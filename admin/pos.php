@@ -1006,7 +1006,7 @@ function escapeHtml(s){const d=document.createElement('div');d.textContent=Strin
 const defaultCustomer = { id: 1, name: 'Consumidor Final', doc_type: 'CC', doc_num: '222222222222', phone: '', email: '', address: '' };
 
 /* ============================================================
-   SONIDO DE APROBACIÓN DE PAGO VIRTUAL (TIMBRE CAJA REGISTRADORA)
+   SONIDO + LECTURA POR VOZ DEL PAGO VIRTUAL (WEB SPEECH API)
 ============================================================ */
 let audioCtx = null;
 
@@ -1019,6 +1019,38 @@ function unlockAudioContext() {
         if (audioCtx && audioCtx.state === 'suspended') {
             audioCtx.resume();
         }
+        if ('speechSynthesis' in window) {
+            window.speechSynthesis.getVoices();
+        }
+    } catch (e) {}
+}
+
+function speakVirtualPayment(senderName, amount, isPartial) {
+    try {
+        if (!('speechSynthesis' in window)) return;
+
+        window.speechSynthesis.cancel();
+
+        const cleanName = String(senderName || 'un cliente').toLowerCase();
+        const roundedAmount = Math.round(Number(amount) || 0);
+        const prefix = isPartial ? 'Abono recibido de ' : 'Recibiste una transferencia de ';
+        const textToSpeak = `${prefix}${cleanName} por ${roundedAmount} pesos.`;
+
+        const utterance = new SpeechSynthesisUtterance(textToSpeak);
+        utterance.lang = 'es-CO';
+        utterance.rate = 1.05;
+        utterance.pitch = 1.0;
+        utterance.volume = 1.0;
+
+        const voices = window.speechSynthesis.getVoices();
+        const spanishVoice = voices.find(v => v.lang.includes('es-CO') || v.lang.includes('es-MX') || v.lang.includes('es-ES') || v.lang.startsWith('es'));
+        if (spanishVoice) {
+            utterance.voice = spanishVoice;
+        }
+
+        setTimeout(() => {
+            window.speechSynthesis.speak(utterance);
+        }, 250);
     } catch (e) {}
 }
 
@@ -1057,7 +1089,8 @@ function playPaymentApprovedSound() {
    ESCUCHA AUTOMÁTICA DE TRANSFERENCIAS BANCARIAS (SMS)
    - Primero descarta Pago Virtual (abono parcial o pago total)
    - Bloquea edición manual del Pago Virtual
-   - Si cubre el 100%, cierra e imprime en automático
+   - Emite timbre y lee en voz alta remitente y monto
+   - Si cubre el 100%, cierra e imprime tras terminar la locución
    - Si es abono parcial, deja el saldo pendiente para que el cajero ingrese el efectivo
 ============================================================ */
 let virtualCheckInterval = null;
@@ -1083,7 +1116,6 @@ function startVirtualPaymentListener() {
     unlockAudioContext();
 
     virtualCheckInterval = setInterval(() => {
-        // Si ya se validó una transferencia en esta venta, detener búsqueda
         if (detectedTransferId !== null) return;
 
         const totalOrder = parseVal(document.getElementById('total').textContent);
@@ -1101,7 +1133,7 @@ function startVirtualPaymentListener() {
 
                     const transferAmt = Number(data.transfer.amount) || 0;
 
-                    // Rellena el campo Pago Virtual (que sigue en readonly para que el cajero no lo altere)
+                    // Rellena el campo Pago Virtual (bloqueado con readonly)
                     const virtInput = document.getElementById('pay-input-Pago Virtual');
                     if (virtInput) {
                         virtInput.value = transferAmt.toLocaleString('es-CO');
@@ -1109,14 +1141,18 @@ function startVirtualPaymentListener() {
                         updatePayTotals();
                     }
 
-                    // Emite el timbre de aprobado
+                    const pendingAfterVirtual = Math.max(0, totalOrder - transferAmt - cashVal);
+                    const isPartial = pendingAfterVirtual > 0.01;
+
+                    // 1. Emite el timbre de caja registradora
                     playPaymentApprovedSound();
 
-                    const pendingAfterVirtual = Math.max(0, totalOrder - transferAmt - cashVal);
+                    // 2. Lee en voz alta el monto y remitente
+                    speakVirtualPayment(data.transfer.sender_name, transferAmt, isPartial);
 
                     if (alertBox) {
                         alertBox.style.display = 'block';
-                        if (pendingAfterVirtual > 0.01) {
+                        if (isPartial) {
                             alertBox.textContent = `✅ Abono virtual aprobado: ${data.transfer.sender_name} envió $${transferAmt.toLocaleString('es-CO')}. Falta cobrar $${pendingAfterVirtual.toLocaleString('es-CO')} en efectivo.`;
                         } else {
                             alertBox.textContent = `✅ Pago total aprobado: ${data.transfer.sender_name} envió $${transferAmt.toLocaleString('es-CO')} (${data.transfer.transfer_time})`;
@@ -1127,11 +1163,11 @@ function startVirtualPaymentListener() {
                         hintBox.style.display = 'none';
                     }
 
-                    // Si cubrió el total completo de la factura, cierra e imprime automáticamente
+                    // Si cubrió el total completo de la factura, espera 3.2s para que termine la voz y cierra/imprime
                     const confirmBtn = document.getElementById('cp-confirm');
-                    if (pendingAfterVirtual <= 0.01 && confirmBtn && !confirmBtn.disabled) {
+                    if (!isPartial && confirmBtn && !confirmBtn.disabled) {
                         stopVirtualPaymentListener();
-                        setTimeout(() => confirmBtn.click(), 900);
+                        setTimeout(() => confirmBtn.click(), 3200);
                     } else {
                         // Si fue abono parcial, enfoca automáticamente la casilla de Efectivo Recibido para ingresar el billete
                         stopVirtualPaymentListener();
@@ -1669,7 +1705,7 @@ function initPayInputs() {
 
 function attachPayInputEvents() {
     document.querySelectorAll('.pay-amount-input').forEach(inp => {
-        if (inp.readOnly) return; // Nunca permitir edición manual en Pago Virtual
+        if (inp.readOnly) return;
 
         inp.removeEventListener('focus', onPayFocus);
         inp.removeEventListener('input', onPayInput);
