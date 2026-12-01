@@ -23,7 +23,6 @@ if ($token !== $TOKEN_SECRETO) {
 $regex = '/recibiste una transferencia de (.+?) por \$([\d,]+\.\d{2}) en tu cuenta (\*\d+).*? el (\d{2}\/\d{2}\/\d{2}) a las (\d{2}:\d{2})/i';
 
 if (!preg_match($regex, $mensaje, $matches)) {
-    // Devolvemos HTTP 200 aunque no coincida el texto para que el botón TEST de la app no marque error de red
     echo json_encode(['success' => false, 'error' => 'Formato de SMS no coincide', 'recibido' => $mensaje]);
     exit;
 }

@@ -12,7 +12,7 @@ $pdo=DB::getConnection();
 
 // --- ENDPOINTS AJAX: BÚSQUEDA Y CREACIÓN RÁPIDA DE CLIENTES + VERIFICACIÓN DE PAGO VIRTUAL ---
 if (isset($_GET['action'])) {
-    if (ob_get_length()) ob_clean(); // Limpia espacios o avisos PHP previos para entregar JSON puro
+    if (ob_get_length()) ob_clean();
 
     if ($_GET['action'] === 'search_customer') {
         header('Content-Type: application/json');
@@ -67,7 +67,7 @@ if (isset($_GET['action'])) {
         exit;
     }
 
-    // NUEVO ENDPOINT: CONSULTAR SI LLEGÓ TRANSFERENCIA BANCARIA POR SMS
+    // ENDPOINT: CONSULTAR SI LLEGÓ TRANSFERENCIA BANCARIA POR SMS (SOPORTA ABONOS PARCIALES Y PAGO TOTAL)
     if ($_GET['action'] === 'check_virtual_payment') {
         header('Content-Type: application/json');
         try {
@@ -80,7 +80,8 @@ if (isset($_GET['action'])) {
                 SELECT id, sender_name, amount, transfer_time
                 FROM bank_transfers
                 WHERE status = 'disponible'
-                  AND ABS(amount - ?) < 1
+                  AND amount > 0
+                  AND amount <= (? + 1)
                   AND created_at >= (NOW() - INTERVAL 10 MINUTE)
                 ORDER BY id DESC
                 LIMIT 1
@@ -160,7 +161,6 @@ function getSalePresentation(PDO $pdo, int $productId, ?int $tierId, bool $hasPr
     }
 
     if ($tierId) {
-        $selectLevel = $hasPriceUnitLevel ? ", pp.unit_level" : "";
         $sql = "
             SELECT pp.id, pp.product_id, pp.price, pp.quantity, pp.unit_label
             " . ($hasPriceUnitLevel ? ", pp.unit_level" : "") . "
@@ -228,7 +228,6 @@ if($action==='sell'&&$_SERVER['REQUEST_METHOD']==='POST'){
     $paymentsList = json_decode($paymentsDataJson, true);
     if (!is_array($paymentsList)) $paymentsList = [];
 
-    // Fallback si viene del formulario antiguo
     if (empty($paymentsList)) {
         $cashRec = max(0, (float)($_POST['cash_received'] ?? 0));
         $virtRec = max(0, (float)($_POST['virtual_received'] ?? 0));
@@ -337,7 +336,19 @@ if($action==='sell'&&$_SERVER['REQUEST_METHOD']==='POST'){
             if($validItems===0)throw new RuntimeException('No existen productos válidos en el carrito.');
             if($total<=0)throw new RuntimeException('El total de la venta no es válido.');
 
-            // VALIDACIÓN Y REGISTRO DE PAGOS DIVERSOS
+            // VALIDACIÓN Y REGISTRO DE PAGOS DIVERSOS (VERIFICANDO CONTRA BANCO SI ES PAGO VIRTUAL)
+            $bankTransferId = !empty($_POST['bank_transfer_id']) ? (int)$_POST['bank_transfer_id'] : 0;
+            $verifiedVirtualAmount = 0.0;
+
+            if ($bankTransferId > 0) {
+                $stmtCheck = $pdo->prepare("SELECT amount FROM bank_transfers WHERE id = ? AND status = 'disponible' FOR UPDATE");
+                $stmtCheck->execute([$bankTransferId]);
+                $btRow = $stmtCheck->fetch(PDO::FETCH_ASSOC);
+                if ($btRow) {
+                    $verifiedVirtualAmount = (float)$btRow['amount'];
+                }
+            }
+
             $totalCovered = 0;
             foreach ($paymentsList as $p) {
                 $method = strtolower(trim($p['method'] ?? 'efectivo'));
@@ -346,6 +357,14 @@ if($action==='sell'&&$_SERVER['REQUEST_METHOD']==='POST'){
                 $cChg = max(0, (float)($p['change_given'] ?? 0));
 
                 if ($amt <= 0 && $cRec <= 0) continue;
+
+                // Seguridad en servidor: Pago Virtual solo se acepta si viene respaldado por SMS bancario real
+                if ($method === 'pago virtual' || $method === 'virtual') {
+                    if ($verifiedVirtualAmount <= 0 || abs($amt - $verifiedVirtualAmount) > 1) {
+                        throw new RuntimeException('El Pago Virtual no está validado por una transferencia bancaria.');
+                    }
+                    $amt = $verifiedVirtualAmount;
+                }
 
                 $totalCovered += $amt;
 
@@ -370,10 +389,10 @@ if($action==='sell'&&$_SERVER['REQUEST_METHOD']==='POST'){
                 throw new RuntimeException('Pago insuficiente. Total: $'.number_format($total,2,',','.').' / Pagado: $'.number_format($totalCovered,2,',','.'));
             }
 
-            // MARCAR TRANSFERENCIA BANCARIA COMO USADA SI SE DETECTÓ POR SMS
-            if (!empty($_POST['bank_transfer_id'])) {
+            // MARCAR TRANSFERENCIA BANCARIA COMO USADA
+            if ($bankTransferId > 0 && $verifiedVirtualAmount > 0) {
                 $stmt = $pdo->prepare("UPDATE bank_transfers SET status = 'usado', order_id = ? WHERE id = ? AND status = 'disponible'");
-                $stmt->execute([$orderId, (int)$_POST['bank_transfer_id']]);
+                $stmt->execute([$orderId, $bankTransferId]);
             }
 
             $stmt=$pdo->prepare("UPDATE orders SET total=? WHERE id=?");
@@ -419,7 +438,6 @@ if($action==='sell'&&$_SERVER['REQUEST_METHOD']==='POST'){
 $currentCategoryId=(int)($_GET['cat']??0);
 $currentSubcategoryId=(int)($_GET['sub']??0);
 
-// Cargar únicamente categorías visibles para esta sucursal
 $stmt=$pdo->prepare("
     SELECT c.id, c.name, c.icon
     FROM categories c
@@ -431,7 +449,6 @@ $stmt=$pdo->prepare("
 $stmt->execute([$currentBranchId]);
 $categories=$stmt->fetchAll(PDO::FETCH_ASSOC);
 
-// Validar y cargar subcategorías visibles
 $subcategories=[];
 if($currentCategoryId>0){
     $stmt=$pdo->prepare("
@@ -481,8 +498,6 @@ if($currentSubcategoryId>0){
 /* ============================================================
    CONSULTAR PRODUCTOS Y PRESENTACIONES CON VISIBILIDAD POR SUCURSAL
 ============================================================ */
-
-// 1. PRODUCTOS BASE
 $whereBase = ["p.active=1", "COALESCE(cv.visible,1)=1", "COALESCE(sv.visible,1)=1"];
 $paramsBase = [$currentBranchId, $currentBranchId, $currentBranchId];
 
@@ -526,7 +541,6 @@ foreach($productsBase as &$p){
 }
 unset($p);
 
-// 2. PRODUCTOS POR PRESENTACIÓN (TIERS)
 $whereTiers = ["p.active=1", "COALESCE(cv.visible,1)=1", "COALESCE(sv.visible,1)=1"];
 $paramsTiers = [$currentBranchId, $currentBranchId, $currentBranchId];
 
@@ -652,9 +666,11 @@ header{display:flex;justify-content:space-between;align-items:center;background:
 
 .pay-inputs-list{display:flex;flex-direction:column;gap:8px;margin-bottom:12px}
 .pay-input-item{display:flex;align-items:center;gap:8px;background:#f1f5f9;padding:6px 10px;border-radius:6px;border:1px solid #cbd5e1}
-.pay-input-item label{font-size:13px;font-weight:bold;width:110px;color:#334155}
+.pay-input-item label{font-size:13px;font-weight:bold;width:125px;color:#334155}
 .pay-input-item input{flex:1;padding:8px;font-size:16px;border:1px solid #cbd5e1;border-radius:4px;outline:none;text-align:right;font-weight:bold}
 .pay-input-item input:focus{border-color:#0078d4;box-shadow:0 0 0 2px rgba(0,120,212,0.2)}
+.pay-input-item input[readonly]{background:#e2e8f0;color:#475569;cursor:not-allowed;border-style:dashed}
+.pay-input-item input[readonly].virtual-verified{background:#dcfce7;color:#15803d;border:1px solid #86efac}
 .pay-input-item .remove-pay-btn{background:transparent;border:none;color:#ef4444;font-weight:bold;cursor:pointer;font-size:16px;padding:2px 6px}
 
 .btn-add-custom-pay{background:#e2e8f0;color:#0f172a;border:1px dashed #94a3b8;padding:6px 10px;border-radius:6px;font-size:12px;font-weight:bold;cursor:pointer;width:100%;margin-bottom:12px;text-align:center}
@@ -668,6 +684,7 @@ header{display:flex;justify-content:space-between;align-items:center;background:
 .btn.secondary{background:#eee;color:#333}
 .error{color:#b00020;margin-top:6px;min-height:18px;font-weight:bold;font-size:13px}
 .transfer-alert{background:#dcfce7;border:1px solid #86efac;color:#166534;padding:8px 10px;border-radius:6px;font-size:13px;font-weight:bold;margin-top:8px;display:none}
+.virtual-waiting-hint{font-size:12px;color:#0284c7;background:#e0f2fe;border:1px solid #bae6fd;padding:6px 10px;border-radius:6px;margin-bottom:10px;font-weight:600}
 
 /* MODALES CLIENTE */
 .modal-overlay{position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(0,0,0,0.5);z-index:2000;display:flex;align-items:center;justify-content:center}
@@ -875,6 +892,10 @@ Stock: <?=$available?> <?=htmlspecialchars($p['unit_label']??'unidad',ENT_QUOTES
     </div>
 </div>
 
+<div class="virtual-waiting-hint" id="virtual-status-hint">
+    📡 Esperando transferencia bancaria (Pago Virtual bloqueado a edición manual)...
+</div>
+
 <div style="font-size:12px; font-weight:bold; color:#475569; margin-bottom:6px;">MÉTODOS DE PAGO:</div>
 <div class="pay-inputs-list" id="pay-inputs-list">
     <!-- Se genera dinámicamente -->
@@ -1008,7 +1029,6 @@ function playPaymentApprovedSound() {
 
         const now = audioCtx.currentTime;
 
-        // Primera nota (Mi5)
         const osc1 = audioCtx.createOscillator();
         const gain1 = audioCtx.createGain();
         osc1.type = 'sine';
@@ -1020,7 +1040,6 @@ function playPaymentApprovedSound() {
         osc1.start(now);
         osc1.stop(now + 0.15);
 
-        // Segunda nota (Do6 - timbre agudo de confirmación)
         const osc2 = audioCtx.createOscillator();
         const gain2 = audioCtx.createGain();
         osc2.type = 'sine';
@@ -1036,6 +1055,10 @@ function playPaymentApprovedSound() {
 
 /* ============================================================
    ESCUCHA AUTOMÁTICA DE TRANSFERENCIAS BANCARIAS (SMS)
+   - Primero descarta Pago Virtual (abono parcial o pago total)
+   - Bloquea edición manual del Pago Virtual
+   - Si cubre el 100%, cierra e imprime en automático
+   - Si es abono parcial, deja el saldo pendiente para que el cajero ingrese el efectivo
 ============================================================ */
 let virtualCheckInterval = null;
 let detectedTransferId = null;
@@ -1046,15 +1069,23 @@ function startVirtualPaymentListener() {
 
     const transferInput = document.getElementById('bank-transfer-id-input');
     const alertBox = document.getElementById('cp-transfer-alert');
+    const hintBox = document.getElementById('virtual-status-hint');
     if (transferInput) transferInput.value = '';
     if (alertBox) {
         alertBox.style.display = 'none';
         alertBox.textContent = '';
     }
+    if (hintBox) {
+        hintBox.style.display = 'block';
+        hintBox.textContent = '📡 Esperando transferencia bancaria (Pago Virtual bloqueado a edición manual)...';
+    }
 
     unlockAudioContext();
 
     virtualCheckInterval = setInterval(() => {
+        // Si ya se validó una transferencia en esta venta, detener búsqueda
+        if (detectedTransferId !== null) return;
+
         const totalOrder = parseVal(document.getElementById('total').textContent);
         const cashVal = parseVal(document.getElementById('pay-input-efectivo')?.value || 0);
         const amountToVerify = Math.max(0, totalOrder - cashVal);
@@ -1064,29 +1095,56 @@ function startVirtualPaymentListener() {
         fetch(`pos.php?action=check_virtual_payment&amount=${amountToVerify}`)
             .then(r => r.json())
             .then(data => {
-                if (data.found && data.transfer && detectedTransferId !== data.transfer.id) {
+                if (data.found && data.transfer && detectedTransferId === null) {
                     detectedTransferId = data.transfer.id;
                     if (transferInput) transferInput.value = data.transfer.id;
 
-                    // Rellena automáticamente el campo "Pago Virtual"
+                    const transferAmt = Number(data.transfer.amount) || 0;
+
+                    // Rellena el campo Pago Virtual (que sigue en readonly para que el cajero no lo altere)
                     const virtInput = document.getElementById('pay-input-Pago Virtual');
                     if (virtInput) {
-                        virtInput.value = Number(data.transfer.amount).toLocaleString('es-CO');
+                        virtInput.value = transferAmt.toLocaleString('es-CO');
+                        virtInput.classList.add('virtual-verified');
                         updatePayTotals();
                     }
 
-                    // Emite el sonido de aprobado en el dispositivo
+                    // Emite el timbre de aprobado
                     playPaymentApprovedSound();
 
-                    // Muestra notificación verde con el nombre del remitente
+                    const pendingAfterVirtual = Math.max(0, totalOrder - transferAmt - cashVal);
+
                     if (alertBox) {
                         alertBox.style.display = 'block';
-                        alertBox.textContent = `✅ Pago aprobado: ${data.transfer.sender_name} envió $${Number(data.transfer.amount).toLocaleString('es-CO')} (${data.transfer.transfer_time})`;
+                        if (pendingAfterVirtual > 0.01) {
+                            alertBox.textContent = `✅ Abono virtual aprobado: ${data.transfer.sender_name} envió $${transferAmt.toLocaleString('es-CO')}. Falta cobrar $${pendingAfterVirtual.toLocaleString('es-CO')} en efectivo.`;
+                        } else {
+                            alertBox.textContent = `✅ Pago total aprobado: ${data.transfer.sender_name} envió $${transferAmt.toLocaleString('es-CO')} (${data.transfer.transfer_time})`;
+                        }
+                    }
+
+                    if (hintBox) {
+                        hintBox.style.display = 'none';
+                    }
+
+                    // Si cubrió el total completo de la factura, cierra e imprime automáticamente
+                    const confirmBtn = document.getElementById('cp-confirm');
+                    if (pendingAfterVirtual <= 0.01 && confirmBtn && !confirmBtn.disabled) {
+                        stopVirtualPaymentListener();
+                        setTimeout(() => confirmBtn.click(), 900);
+                    } else {
+                        // Si fue abono parcial, enfoca automáticamente la casilla de Efectivo Recibido para ingresar el billete
+                        stopVirtualPaymentListener();
+                        const cashInp = document.getElementById('pay-input-efectivo');
+                        if (cashInp) {
+                            activePayInput = cashInp;
+                            cashInp.focus();
+                        }
                     }
                 }
             })
             .catch(() => {});
-    }, 3000); // Revisa cada 3 segundos
+    }, 3000);
 }
 
 function stopVirtualPaymentListener() {
@@ -1127,6 +1185,7 @@ function parseVal(v) {
 }
 
 function formatLiveInput(inp) {
+    if (inp.readOnly) return;
     let raw = inp.value.replace(/[^\d]/g, '');
     if (!raw) {
         inp.value = '';
@@ -1578,13 +1637,14 @@ document.querySelectorAll('.product-card:not(.disabled)').forEach(card=>{
 
 /* ============================================================
    SISTEMA DE COBRO MULTI-MÉTODOS / PAGOS MIXTOS
+   - Pago Virtual aparece primero y en modo readonly (bloqueado)
 ============================================================ */
 let activePayInput = null;
 let customPayCounter = 0;
 
 const defaultPayMethods = [
-    { key: 'efectivo', label: '💵 Efectivo Recibido' },
-    { key: 'Pago Virtual', label: '📱 Pago Virtual' },
+    { key: 'Pago Virtual', label: '📱 Pago Virtual 🔒', readonly: true },
+    { key: 'efectivo', label: '💵 Efectivo Recibido', readonly: false },
 ];
 
 function initPayInputs() {
@@ -1593,9 +1653,10 @@ function initPayInputs() {
 
     let html = '';
     defaultPayMethods.forEach(m => {
+        const roAttr = m.readonly ? 'readonly tabindex="-1" title="Se llena automáticamente al recibir transferencia SMS"' : '';
         html += `<div class="pay-input-item">
             <label for="pay-input-${m.key}">${m.label}</label>
-            <input type="text" id="pay-input-${m.key}" class="pay-amount-input" data-method="${m.key}" inputmode="numeric" placeholder="0" autocomplete="off">
+            <input type="text" id="pay-input-${m.key}" class="pay-amount-input" data-method="${m.key}" inputmode="numeric" placeholder="0" autocomplete="off" ${roAttr}>
         </div>`;
     });
 
@@ -1608,6 +1669,8 @@ function initPayInputs() {
 
 function attachPayInputEvents() {
     document.querySelectorAll('.pay-amount-input').forEach(inp => {
+        if (inp.readOnly) return; // Nunca permitir edición manual en Pago Virtual
+
         inp.removeEventListener('focus', onPayFocus);
         inp.removeEventListener('input', onPayInput);
         inp.removeEventListener('keydown', onPayKeydown);
@@ -1619,10 +1682,12 @@ function attachPayInputEvents() {
 }
 
 function onPayFocus() {
+    if (this.readOnly) return;
     activePayInput = this;
 }
 
 function onPayInput() {
+    if (this.readOnly) return;
     formatLiveInput(this);
     updatePayTotals();
 }
@@ -1640,7 +1705,7 @@ function onPayKeydown(e) {
 function addCustomPayRow() {
     customPayCounter++;
     const key = 'custom_' + customPayCounter;
-    const name = prompt('Nombre del canal o pago adicional (Ej: Transferencia Bancolombia, Bono, etc.):', 'Otro ' + customPayCounter);
+    const name = prompt('Nombre del canal o pago adicional (Ej: Bono, Datafono, etc.):', 'Otro ' + customPayCounter);
     if (!name) return;
 
     const list = document.getElementById('pay-inputs-list');
@@ -1731,7 +1796,7 @@ function updatePayTotals() {
 
     document.querySelectorAll('.numpad button').forEach(btn => {
         btn.addEventListener('click', () => {
-            if (!activePayInput) return;
+            if (!activePayInput || activePayInput.readOnly) return;
             const k = btn.dataset.key;
             if (k === 'back') {
                 let raw = activePayInput.value.replace(/[^\d]/g, '');
