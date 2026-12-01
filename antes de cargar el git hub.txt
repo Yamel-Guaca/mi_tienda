@@ -8,3 +8,49 @@ guardar copia de seguridad
 guardar copia de seguridad
 guardar copia de seguridad
 
+
+
+.................imágenes panorámicas ideales...................................
+
+Para obtener o preparar las imágenes panorámicas ideales para tu carrusel (con una proporción aproximada de 1400 x 360 píxeles, es decir, muy anchas y poco altas), tienes tres formas muy sencillas y gratuitas de hacerlo:
+
+Opción 1: Diseñarlas a medida en Canva (Recomendado para promociones)
+Si quieres poner texto promocional (ej. "Descuentos por paca", "Envíos a domicilio") 
+junto con fotos de tus bolsas o desechables:
+
+Entra a Canva.com (es gratis).
+
+Haz clic en Crear un diseño > Tamaño personalizado.
+
+Escribe Ancho: 1400 y Alto: 360 (en píxeles px) y dale a Crear.
+
+Pon un fondo con los colores de tu tienda, sube las fotos de tus productos (puedes quitarles el fondo o ponerlas en un costado) y agrega el texto grande al otro lado.
+
+Descárgalo como JPG o PNG y súbelo en admin/banners.php.
+
+Opción 2: Recortar fotos que ya tengas (Sin instalar nada)
+Si ya tienes fotografías de tu local, bodega o mercancía y solo quieres ajustarlas al tamaño exacto para que no se deformen:
+
+Entra a iLoveIMG.com (herramienta Recortar imagen) o Photopea.com.
+
+Sube tu foto.
+
+En las opciones de recorte, escribe exactamente Ancho: 1400 y Alto: 360 (o selecciona la proporción 3.8 : 1).
+
+Encuadra la parte horizontal que quieres que se vea en el carrusel y descarga la imagen.
+
+Opción 3: Descargar fotos panorámicas de stock gratuitas
+Si buscas imágenes genéricas de alta calidad (empaques, envases ecológicos, comercio, entregas) para complementar tus promociones:
+
+Entra a Unsplash.com o Pexels.com.
+
+Busca términos en inglés o español como "packaging", "plastic cups", "delivery" o "warehouse".
+
+En los filtros de búsqueda de Pexels/Unsplash, elige Orientación: Horizontal (Landscape), descárgala y luego recórtala a 1400 x 360 siguiendo la Opción 2.
+
+💡 3 consejos rápidos para que se vean profesionales en el catálogo:
+No pongas texto muy pegado a los bordes izquierdo o derecho: En tu catálogo están las flechas ❮ y ❯ a los lados y los puntos abajo, así que centra la información importante.
+
+Peso de la imagen: Procura que cada banner pese menos de 300 KB (puedes pasarlo por TinyPNG.com o iLoveIMG Comprimir) para que el catálogo cargue instantáneamente incluso en celulares con datos móviles.
+
+Formato: Usa .jpg para fotografías y .webp o .png si tienen textos nítidos o logotipos.

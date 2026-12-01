@@ -412,6 +412,40 @@ CREATE TABLE IF NOT EXISTS corresponsal_extra_arqueo_counts (
 
 ...........todo hasta aqui cargado........versio 1.2
 
+tabla dedicada para los banners y una sección administrativa propia 
+(o un bloque en tu panel de administración) donde puedas subir banners promocionales 
+en formato panorámico (ej. 1200x360 px o 1400x400 px), activarlos/desactivarlos y 
+asignarles un título o enlace opcional.
+
+CREATE TABLE web_banners (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    title VARCHAR(150) DEFAULT NULL,
+    filename VARCHAR(255) NOT NULL,
+    link_url VARCHAR(255) DEFAULT NULL,
+    sort_order INT DEFAULT 0,
+    active TINYINT(1) DEFAULT 1,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+
+1. Tabla en MySQL para guardar las transferencias
+Crea esta tabla en tu base de datos para almacenar los pagos entrantes 
+y evitar que un mismo mensaje se use dos veces:
+
+CREATE TABLE bank_transfers (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    sender_name VARCHAR(150) NOT NULL,
+    amount DECIMAL(12,2) NOT NULL,
+    account_last4 VARCHAR(20) NULL,
+    transfer_date VARCHAR(20) NULL,
+    transfer_time VARCHAR(20) NULL,
+    raw_message TEXT,
+    status ENUM('disponible', 'usado') DEFAULT 'disponible',
+    order_id INT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+
 
 
 

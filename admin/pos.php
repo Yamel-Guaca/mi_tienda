@@ -10,7 +10,7 @@ require_once __DIR__.'/../includes/db.php';
 require_role([1,3]);
 $pdo=DB::getConnection();
 
-// --- ENDPOINTS AJAX: BÚSQUEDA Y CREACIÓN RÁPIDA DE CLIENTES ---
+// --- ENDPOINTS AJAX: BÚSQUEDA Y CREACIÓN RÁPIDA DE CLIENTES + VERIFICACIÓN DE PAGO VIRTUAL ---
 if (isset($_GET['action'])) {
     if (ob_get_length()) ob_clean(); // Limpia espacios o avisos PHP previos para entregar JSON puro
 
@@ -63,6 +63,37 @@ if (isset($_GET['action'])) {
             ]);
         } catch (Throwable $e) {
             echo json_encode(['success' => false, 'error' => 'Error en Base de Datos: ' . $e->getMessage()]);
+        }
+        exit;
+    }
+
+    // NUEVO ENDPOINT: CONSULTAR SI LLEGÓ TRANSFERENCIA BANCARIA POR SMS
+    if ($_GET['action'] === 'check_virtual_payment') {
+        header('Content-Type: application/json');
+        try {
+            $expectedAmount = (float)($_GET['amount'] ?? 0);
+            if ($expectedAmount <= 0) {
+                echo json_encode(['found' => false]);
+                exit;
+            }
+            $stmt = $pdo->prepare("
+                SELECT id, sender_name, amount, transfer_time
+                FROM bank_transfers
+                WHERE status = 'disponible'
+                  AND ABS(amount - ?) < 1
+                  AND created_at >= (NOW() - INTERVAL 10 MINUTE)
+                ORDER BY id DESC
+                LIMIT 1
+            ");
+            $stmt->execute([$expectedAmount]);
+            $transfer = $stmt->fetch(PDO::FETCH_ASSOC);
+
+            echo json_encode([
+                'found' => (bool)$transfer,
+                'transfer' => $transfer ?: null
+            ]);
+        } catch (Throwable $e) {
+            echo json_encode(['found' => false]);
         }
         exit;
     }
@@ -337,6 +368,12 @@ if($action==='sell'&&$_SERVER['REQUEST_METHOD']==='POST'){
 
             if ($totalCovered + 0.01 < $total) {
                 throw new RuntimeException('Pago insuficiente. Total: $'.number_format($total,2,',','.').' / Pagado: $'.number_format($totalCovered,2,',','.'));
+            }
+
+            // MARCAR TRANSFERENCIA BANCARIA COMO USADA SI SE DETECTÓ POR SMS
+            if (!empty($_POST['bank_transfer_id'])) {
+                $stmt = $pdo->prepare("UPDATE bank_transfers SET status = 'usado', order_id = ? WHERE id = ? AND status = 'disponible'");
+                $stmt->execute([$orderId, (int)$_POST['bank_transfer_id']]);
             }
 
             $stmt=$pdo->prepare("UPDATE orders SET total=? WHERE id=?");
@@ -630,6 +667,7 @@ header{display:flex;justify-content:space-between;align-items:center;background:
 .btn.primary{background:#0078d4;color:#fff;font-weight:bold}
 .btn.secondary{background:#eee;color:#333}
 .error{color:#b00020;margin-top:6px;min-height:18px;font-weight:bold;font-size:13px}
+.transfer-alert{background:#dcfce7;border:1px solid #86efac;color:#166534;padding:8px 10px;border-radius:6px;font-size:13px;font-weight:bold;margin-top:8px;display:none}
 
 /* MODALES CLIENTE */
 .modal-overlay{position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(0,0,0,0.5);z-index:2000;display:flex;align-items:center;justify-content:center}
@@ -806,6 +844,7 @@ Stock: <?=$available?> <?=htmlspecialchars($p['unit_label']??'unidad',ENT_QUOTES
 <form action="?action=sell&cat=<?=$currentCategoryId?>&sub=<?=$currentSubcategoryId?>" method="POST" id="sell-form">
     <input type="hidden" name="items" id="items-input">
     <input type="hidden" name="payments_json" id="payments-json-input">
+    <input type="hidden" name="bank_transfer_id" id="bank-transfer-id-input">
     <!-- CAMPOS OCULTOS DE CLIENTE -->
     <input type="hidden" name="customer_id" id="cust-id-input">
     <input type="hidden" name="customer_name" id="cust-name-input">
@@ -854,6 +893,7 @@ Stock: <?=$available?> <?=htmlspecialchars($p['unit_label']??'unidad',ENT_QUOTES
 <button id="cp-cancel" class="btn secondary" type="button">Cancelar</button>
 <button id="cp-confirm" class="btn primary" disabled type="button">Confirmar Venta (Enter ↵)</button>
 </div>
+<div id="cp-transfer-alert" class="transfer-alert"></div>
 <div id="cp-error" class="error"></div>
 </div>
 </div>
@@ -943,6 +983,118 @@ function goToSubcategory(cat,sub){location.href="pos.php?mode=tactil&cat="+cat+"
 function escapeHtml(s){const d=document.createElement('div');d.textContent=String(s??'');return d.innerHTML;}
 
 const defaultCustomer = { id: 1, name: 'Consumidor Final', doc_type: 'CC', doc_num: '222222222222', phone: '', email: '', address: '' };
+
+/* ============================================================
+   SONIDO DE APROBACIÓN DE PAGO VIRTUAL (TIMBRE CAJA REGISTRADORA)
+============================================================ */
+let audioCtx = null;
+
+function unlockAudioContext() {
+    try {
+        if (!audioCtx) {
+            const AudioContext = window.AudioContext || window.webkitAudioContext;
+            if (AudioContext) audioCtx = new AudioContext();
+        }
+        if (audioCtx && audioCtx.state === 'suspended') {
+            audioCtx.resume();
+        }
+    } catch (e) {}
+}
+
+function playPaymentApprovedSound() {
+    try {
+        unlockAudioContext();
+        if (!audioCtx) return;
+
+        const now = audioCtx.currentTime;
+
+        // Primera nota (Mi5)
+        const osc1 = audioCtx.createOscillator();
+        const gain1 = audioCtx.createGain();
+        osc1.type = 'sine';
+        osc1.frequency.setValueAtTime(659.25, now);
+        gain1.gain.setValueAtTime(0.3, now);
+        gain1.gain.exponentialRampToValueAtTime(0.01, now + 0.15);
+        osc1.connect(gain1);
+        gain1.connect(audioCtx.destination);
+        osc1.start(now);
+        osc1.stop(now + 0.15);
+
+        // Segunda nota (Do6 - timbre agudo de confirmación)
+        const osc2 = audioCtx.createOscillator();
+        const gain2 = audioCtx.createGain();
+        osc2.type = 'sine';
+        osc2.frequency.setValueAtTime(1046.50, now + 0.12);
+        gain2.gain.setValueAtTime(0.4, now + 0.12);
+        gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
+        osc2.connect(gain2);
+        gain2.connect(audioCtx.destination);
+        osc2.start(now + 0.12);
+        osc2.stop(now + 0.65);
+    } catch (e) {}
+}
+
+/* ============================================================
+   ESCUCHA AUTOMÁTICA DE TRANSFERENCIAS BANCARIAS (SMS)
+============================================================ */
+let virtualCheckInterval = null;
+let detectedTransferId = null;
+
+function startVirtualPaymentListener() {
+    stopVirtualPaymentListener();
+    detectedTransferId = null;
+
+    const transferInput = document.getElementById('bank-transfer-id-input');
+    const alertBox = document.getElementById('cp-transfer-alert');
+    if (transferInput) transferInput.value = '';
+    if (alertBox) {
+        alertBox.style.display = 'none';
+        alertBox.textContent = '';
+    }
+
+    unlockAudioContext();
+
+    virtualCheckInterval = setInterval(() => {
+        const totalOrder = parseVal(document.getElementById('total').textContent);
+        const cashVal = parseVal(document.getElementById('pay-input-efectivo')?.value || 0);
+        const amountToVerify = Math.max(0, totalOrder - cashVal);
+
+        if (amountToVerify <= 0) return;
+
+        fetch(`pos.php?action=check_virtual_payment&amount=${amountToVerify}`)
+            .then(r => r.json())
+            .then(data => {
+                if (data.found && data.transfer && detectedTransferId !== data.transfer.id) {
+                    detectedTransferId = data.transfer.id;
+                    if (transferInput) transferInput.value = data.transfer.id;
+
+                    // Rellena automáticamente el campo "Pago Virtual"
+                    const virtInput = document.getElementById('pay-input-Pago Virtual');
+                    if (virtInput) {
+                        virtInput.value = Number(data.transfer.amount).toLocaleString('es-CO');
+                        updatePayTotals();
+                    }
+
+                    // Emite el sonido de aprobado en el dispositivo
+                    playPaymentApprovedSound();
+
+                    // Muestra notificación verde con el nombre del remitente
+                    if (alertBox) {
+                        alertBox.style.display = 'block';
+                        alertBox.textContent = `✅ Pago aprobado: ${data.transfer.sender_name} envió $${Number(data.transfer.amount).toLocaleString('es-CO')} (${data.transfer.transfer_time})`;
+                    }
+                }
+            })
+            .catch(() => {});
+    }, 3000); // Revisa cada 3 segundos
+}
+
+function stopVirtualPaymentListener() {
+    if (virtualCheckInterval) {
+        clearInterval(virtualCheckInterval);
+        virtualCheckInterval = null;
+    }
+}
 
 /* ============================================================
    FUNCIONES DE FORMATO MONETARIO (COLOMBIA / SEPARACIÓN DE MILES)
@@ -1570,6 +1722,9 @@ function updatePayTotals() {
         panel.setAttribute('aria-hidden', 'false');
         updatePayTotals();
         
+        // Inicia escucha de transferencias bancarias al abrir el cobro
+        startVirtualPaymentListener();
+        
         const firstCash = document.getElementById('pay-input-efectivo');
         if (firstCash) firstCash.focus();
     });
@@ -1592,6 +1747,7 @@ function updatePayTotals() {
     });
 
     cancelBtn.addEventListener('click', () => {
+        stopVirtualPaymentListener();
         panel.style.display = 'none';
         panel.setAttribute('aria-hidden', 'true');
         document.getElementById('cp-error').textContent = '';
@@ -1644,6 +1800,7 @@ function updatePayTotals() {
             return;
         }
 
+        stopVirtualPaymentListener();
         confirmBtn.disabled = true;
         confirmBtn.textContent = 'Procesando...';
 
@@ -1659,14 +1816,13 @@ function updatePayTotals() {
     const input = document.getElementById('global-search');
     const clear = document.getElementById('global-search-clear');
     const grid  = document.getElementById('products-grid');
-    const catNav = document.querySelector('.cat-nav-bar'); // Selecciona el contenedor de categorías
+    const catNav = document.querySelector('.cat-nav-bar');
 
     if(!input || !grid) return;
 
     function filter(term){
         term = String(term || '').trim().toLowerCase();
 
-        // Oculta la barra de categorías si hay búsqueda activa; la vuelve a mostrar si está vacía
         if (catNav) {
             catNav.style.display = term !== '' ? 'none' : 'flex';
         }

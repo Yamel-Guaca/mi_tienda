@@ -177,6 +177,7 @@ try {
     <a href="/mi_tienda/admin/categorias_web.php" class="quick-btn quick-btn-success">Categorias Web</a>
     <a href="/mi_tienda/admin/cierre_corresponsal.php" class="quick-btn quick-btn-success">Cierre Corresponsal</a>
     <a href="/mi_tienda/admin/reporte_corresponsal.php" class="quick-btn quick-btn-success">Reporte Corresponsal</a>
+    <a href="/mi_tienda/admin/banners.php" class="quick-btn quick-btn-success">Fotos del Banner Carrusel</a>
     
 </div>
 

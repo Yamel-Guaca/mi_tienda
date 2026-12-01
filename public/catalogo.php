@@ -1,5 +1,6 @@
 <?php
-// catalogo.php - Catálogo Virtual Integrado con Categorías Web Personalizadas
+// C:\xampp\htdocs\mi_tienda\public\catalogo.php
+// Catálogo Virtual (Únicamente datos principales de Editar Producto + Carrusel de Banners)
 require_once __DIR__ . '/../includes/db.php';
 
 try {
@@ -28,11 +29,11 @@ try {
 $where = [];
 $params = [];
 
-// Mostrar solo productos visibles y activos
+// Solo productos marcados como Visibles en Web y Activos en Editar Producto
 $where[] = "p.visible_web = 1";
 $where[] = "p.active = 1";
 
-// BUSCADOR: Busca por Nombre, SKU, Categoría interna/subcategoría o Categoría Web
+// Buscador
 if ($q !== '') {
     $where[] = "(
         p.name LIKE :q1 
@@ -54,7 +55,7 @@ if ($q !== '') {
     $params[':q5'] = $qParam;
 }
 
-// FILTRO POR CATEGORÍA WEB PERSONALIZADA
+// Filtro por categoría web
 if ($catId > 0) {
     $where[] = "p.id IN (SELECT product_id FROM web_category_products WHERE web_category_id = :catId)";
     $params[':catId'] = $catId;
@@ -69,11 +70,11 @@ if (isset($_GET['stock']) && $_GET['stock'] !== '') {
 }
 
 if (!empty($_GET['min'])) {
-    $where[] = "COALESCE(p.price_unit, p.price) >= :min";
+    $where[] = "COALESCE(NULLIF(p.price_unit, 0), p.price) >= :min";
     $params[':min'] = floatval($_GET['min']);
 }
 if (!empty($_GET['max'])) {
-    $where[] = "COALESCE(p.price_unit, p.price) <= :max";
+    $where[] = "COALESCE(NULLIF(p.price_unit, 0), p.price) <= :max";
     $params[':max'] = floatval($_GET['max']);
 }
 
@@ -95,11 +96,13 @@ $stmtCount->execute($params);
 $total = (int)$stmtCount->fetchColumn();
 $totalPages = max(1, ceil($total / $perPage));
 
-// --- Consulta principal de productos ---
+// --- Consulta principal: SOLO datos base de Editar Producto (sin product_prices ni sucursales) ---
 $sql = "
     SELECT 
-        p.*,
-        COALESCE(p.price_unit, p.price, 0) AS price,
+        p.id,
+        p.name,
+        p.sku,
+        COALESCE(NULLIF(p.price_unit, 0), p.price, 0) AS final_price,
         COALESCE(inv.stock, 0) AS stock,
         (
             SELECT GROUP_CONCAT(wc.name SEPARATOR ', ')
@@ -114,7 +117,7 @@ $sql = "
             LIMIT 1
         ) AS main_image,
         (
-            SELECT GROUP_CONCAT(CONCAT(id, ':', filename) SEPARATOR '||') 
+            SELECT GROUP_CONCAT(filename SEPARATOR '||') 
             FROM product_images 
             WHERE product_id = p.id
         ) AS images_list
@@ -138,36 +141,21 @@ $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
 $stmt->execute();
 $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-// --- Cargar Presentaciones (product_prices) ---
-$productIds = array_column($products, 'id');
-$pricesByProduct = [];
-if (!empty($productIds)) {
-    $inClause = implode(',', array_fill(0, count($productIds), '?'));
-    try {
-        $stmtPrices = $pdo->prepare("SELECT * FROM product_prices WHERE product_id IN ($inClause) ORDER BY id ASC");
-        $stmtPrices->execute($productIds);
-        foreach ($stmtPrices->fetchAll(PDO::FETCH_ASSOC) as $row) {
-            $pricesByProduct[$row['product_id']][] = $row;
-        }
-    } catch (Exception $e) {}
-}
-
-// --- Consulta para imágenes del carrusel promocional ---
+// --- Imágenes del carrusel promocional (Desde la tabla web_banners) ---
 $bannerImages = [];
 try {
     $bannerSql = "
-        SELECT pi.filename, p.name 
-        FROM product_images pi
-        JOIN products p ON p.id = pi.product_id
-        WHERE p.visible_web = 1 AND p.active = 1
-        ORDER BY RAND()
-        LIMIT 20
+        SELECT filename, title, link_url 
+        FROM web_banners 
+        WHERE active = 1 
+        ORDER BY sort_order ASC, id DESC
     ";
     $stmtBanner = $pdo->query($bannerSql);
     while ($row = $stmtBanner->fetch(PDO::FETCH_ASSOC)) {
         $bannerImages[] = [
-            'src' => '/mi_tienda/uploads/products/' . $row['filename'],
-            'alt' => $row['name']
+            'src'  => '/mi_tienda/uploads/banners/' . $row['filename'],
+            'alt'  => $row['title'] ?: 'Promoción',
+            'link' => $row['link_url'] ?? ''
         ];
     }
 } catch (Exception $e) {}
@@ -222,16 +210,17 @@ function safe_json_attr($data) {
     nav { display: flex; gap: 6px; align-items: center; }
     .btn-cart { background: var(--amarillo) !important; color: var(--azul-dark) !important; font-weight: 700 !important; padding: 9px 16px !important; border-radius: 6px; text-decoration: none; }
 
-    /* MENÚ DE CATEGORÍAS WEB */
+    /* Menú de Categorías Web */
     .cat-nav-bar { background: #fff; border-bottom: 1px solid #e2e8f0; padding: 10px 0; margin-bottom: 20px; box-shadow: 0 2px 4px rgba(0,0,0,0.02); }
     .cat-list { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; scrollbar-width: thin; }
     .cat-item { padding: 6px 14px; border-radius: 20px; background: #f1f5f9; color: #334155; text-decoration: none; font-size: 13px; font-weight: 600; white-space: nowrap; transition: all 0.2s; }
     .cat-item:hover, .cat-item.active { background: var(--azul); color: #fff; }
 
-    /* CARRUSEL DE BANNERS */
+    /* Carrusel de Banners */
     .hero-banner-carousel { position: relative; width: 100%; margin-bottom: 24px; overflow: hidden; border-radius: 14px; box-shadow: 0 4px 15px rgba(0,0,0,0.08); background: #000; }
     .hero-banner-slides { display: flex; transition: transform 0.5s ease-in-out; width: 100%; }
     .hero-slide { min-width: 100%; box-sizing: border-box; position: relative; }
+    .hero-slide a { display: block; width: 100%; }
     .hero-slide img { width: 100%; height: 260px; object-fit: cover; display: block; }
     .hero-prev-btn, .hero-next-btn { position: absolute; top: 50%; transform: translateY(-50%); background: rgba(0, 0, 0, 0.5); color: #fff; border: none; font-size: 20px; padding: 12px 10px; cursor: pointer; border-radius: 6px; z-index: 10; }
     .hero-prev-btn { left: 10px; }
@@ -246,7 +235,6 @@ function safe_json_attr($data) {
     .oferta-card:hover { transform: translateY(-4px); }
     .oferta-card h4 { color: var(--azul); font-size: 15px; margin: 8px 0 4px 0; text-transform: uppercase; }
     .price { font-weight: 800; color: var(--azul-dark); font-size: 1.15rem; }
-    .discount-badge { position: absolute; left: 14px; top: 14px; background: #E53935; color: #fff; padding: 4px 8px; border-radius: 6px; font-weight: 800; font-size: 12px; z-index: 10; }
     .badge-out { position: absolute; right: 14px; top: 14px; background: #4B5563; color: #fff; padding: 4px 8px; border-radius: 6px; font-weight: 700; font-size: 12px; z-index: 10; }
 
     /* Carousel */
@@ -258,11 +246,6 @@ function safe_json_attr($data) {
     .carousel-thumb { width: var(--thumb-size); height: calc(var(--thumb-size) * 0.72); border-radius: 6px; overflow: hidden; flex: 0 0 auto; border: 2px solid transparent; cursor: pointer; }
     .carousel-thumb img { width: 100%; height: 100%; object-fit: cover; }
     .carousel-thumb.active { border-color: var(--amarillo); }
-
-    /* Select Presentaciones */
-    .tier-select-wrapper { margin-top: 8px; margin-bottom: 4px; }
-    .tier-select-wrapper label { font-size: 12px; font-weight: 600; color: var(--dim); display: block; margin-bottom: 2px; }
-    .tier-select { width: 100%; padding: 6px 10px; border-radius: 6px; border: 1px solid #cbd5e1; font-size: 13px; font-weight: 600; color: #334155; background: #fff; cursor: pointer; }
 
     /* Toast */
     .toast-notification { position: fixed; bottom: 30px; right: 20px; background: var(--azul-dark); color: #fff; padding: 12px 20px; border-radius: 8px; border-left: 4px solid var(--amarillo); box-shadow: 0 10px 25px rgba(0, 0, 0, 0.2); z-index: 300; transform: translateY(100px); opacity: 0; transition: all 0.3s ease; }
@@ -309,7 +292,6 @@ function safe_json_attr($data) {
   </div>
 </header>
 
-<!-- BARRA DE NAVEGACIÓN DE CATEGORÍAS WEB PERSONALIZADAS -->
 <div class="cat-nav-bar">
   <div class="wrap">
     <div class="cat-list">
@@ -325,7 +307,6 @@ function safe_json_attr($data) {
 
 <main class="wrap" style="padding-bottom:40px">
 
-  <!-- CARRUSEL PROMOCIONAL SUPERIOR -->
   <?php if (!empty($bannerImages) && $catId === 0 && empty($q)): ?>
     <div class="hero-banner-carousel">
       <button class="hero-prev-btn" onclick="moveHeroSlide(-1)">&#10094;</button>
@@ -333,7 +314,13 @@ function safe_json_attr($data) {
       <div class="hero-banner-slides" id="heroBannerSlides">
         <?php foreach ($bannerImages as $img): ?>
           <div class="hero-slide">
-            <img src="<?= htmlspecialchars($img['src']) ?>" alt="<?= htmlspecialchars($img['alt']) ?>" loading="lazy">
+            <?php if (!empty($img['link'])): ?>
+              <a href="<?= htmlspecialchars($img['link']) ?>">
+                <img src="<?= htmlspecialchars($img['src']) ?>" alt="<?= htmlspecialchars($img['alt']) ?>" loading="lazy">
+              </a>
+            <?php else: ?>
+              <img src="<?= htmlspecialchars($img['src']) ?>" alt="<?= htmlspecialchars($img['alt']) ?>" loading="lazy">
+            <?php endif; ?>
           </div>
         <?php endforeach; ?>
       </div>
@@ -359,27 +346,19 @@ function safe_json_attr($data) {
       <?php foreach ($products as $p): 
         $pId = (int)$p['id'];
         $images = [];
-        $imageMap = [];
 
         if (!empty($p['images_list'])) {
-          foreach (explode('||', $p['images_list']) as $item) {
-            $parts = explode(':', $item, 2);
-            if (count($parts) === 2) {
-              $imgId = (int)$parts[0];
-              $f = trim($parts[1]);
-              if ($f !== '') {
-                $imgPath = '/mi_tienda/uploads/products/' . $f;
-                $images[] = $imgPath;
-                $imageMap[$imgId] = $imgPath;
-              }
-            } else {
-              $f = trim($item);
-              if ($f !== '') $images[] = '/mi_tienda/uploads/products/' . $f;
+          foreach (explode('||', $p['images_list']) as $f) {
+            $f = trim($f);
+            if ($f !== '') {
+              $images[] = '/mi_tienda/uploads/products/' . $f;
             }
           }
         }
 
-        if (empty($images)) $images[] = 'https://picsum.photos/seed/noimg/600/400';
+        if (empty($images)) {
+          $images[] = 'https://picsum.photos/seed/noimg/600/400';
+        }
 
         if (!empty($p['main_image'])) {
           $mainPath = '/mi_tienda/uploads/products/' . $p['main_image'];
@@ -389,19 +368,9 @@ function safe_json_attr($data) {
 
         $images = array_values(array_unique($images));
         $dataImages = safe_json_attr($images);
-
-        $discountPercent = null;
-        if (isset($p['old_price']) && is_numeric($p['old_price']) && floatval($p['old_price']) > floatval($p['price']) && floatval($p['old_price']) > 0) {
-          $discountPercent = round((1 - (floatval($p['price']) / floatval($p['old_price']))) * 100);
-        }
-
-        $tiers = $pricesByProduct[$pId] ?? [];
-        $initialPrice = (float)$p['price'];
+        $unitPrice = (float)$p['final_price'];
       ?>
         <article class="oferta-card" data-product-id="<?= $pId ?>">
-          <?php if ($discountPercent): ?>
-            <div class="discount-badge">-<?= $discountPercent ?>%</div>
-          <?php endif; ?>
           <?php if (intval($p['stock']) <= 0): ?>
             <div class="badge-out">Agotado</div>
           <?php endif; ?>
@@ -428,42 +397,16 @@ function safe_json_attr($data) {
             <p style="color:var(--dim);font-size:12px;margin-bottom:4px;"><?= htmlspecialchars($p['web_categories_names']) ?></p>
           <?php endif; ?>
 
-          <!-- SELECTOR DE PRESENTACIONES -->
-          <?php if (!empty($tiers)): ?>
-            <div class="tier-select-wrapper">
-              <label>Presentación:</label>
-              <select class="tier-select" data-product-id="<?= $pId ?>">
-                <option value="0" 
-                        data-price="<?= htmlspecialchars($initialPrice) ?>" 
-                        data-label="Unidad base"
-                        data-image="">
-                  Unidad base ($<?= number_format($initialPrice, 2) ?>)
-                </option>
-                <?php foreach ($tiers as $t): 
-                  $tImg = !empty($t['image_id']) && isset($imageMap[$t['image_id']]) ? $imageMap[$t['image_id']] : '';
-                ?>
-                  <option value="<?= (int)$t['id'] ?>" 
-                          data-price="<?= htmlspecialchars($t['price']) ?>" 
-                          data-label="<?= htmlspecialchars($t['unit_label']) ?>"
-                          data-image="<?= htmlspecialchars($tImg) ?>">
-                    <?= htmlspecialchars($t['unit_label']) ?> (x<?= (int)$t['quantity'] ?>) - $<?= number_format((float)$t['price'], 2) ?>
-                  </option>
-                <?php endforeach; ?>
-              </select>
-            </div>
-          <?php endif; ?>
-
           <div style="margin-top:auto;display:flex;justify-content:space-between;align-items:flex-end;padding-top:10px">
             <div>
-              <div class="price price-display">$<?= number_format($initialPrice, 2) ?></div>
+              <div class="price">$<?= number_format($unitPrice, 2) ?></div>
               <div style="font-size:12px;color:var(--dim)">Stock: <?= intval($p['stock']) ?></div>
             </div>
 
             <button class="btn-link add-to-cart"
                     data-id="<?= $pId ?>"
                     data-name="<?= htmlspecialchars($p['name']) ?>"
-                    data-price="<?= $initialPrice ?>"
-                    data-tier-label=""
+                    data-price="<?= $unitPrice ?>"
                     <?= (intval($p['stock']) <= 0) ? 'disabled' : '' ?>>
               <?= (intval($p['stock']) <= 0) ? 'Agotado' : 'Agregar' ?>
             </button>
@@ -496,7 +439,6 @@ function safe_json_attr($data) {
 </div>
 
 <script>
-// --- Lógica del Carrusel Banner Superior ---
 let currentHeroSlide = 0;
 const heroSlides = document.querySelectorAll('.hero-slide');
 const totalHeroSlides = heroSlides.length;
@@ -523,12 +465,9 @@ function goToHeroSlide(index) {
 }
 
 if (totalHeroSlides > 0) {
-  setInterval(() => {
-    moveHeroSlide(1);
-  }, 4500);
+  setInterval(() => moveHeroSlide(1), 4500);
 }
 
-// --- Carrito & Toast ---
 function updateCartCount() {
   const cart = JSON.parse(localStorage.getItem('cart_v1') || '[]');
   const totalQty = cart.reduce((s, i) => s + (i.qty || 0), 0);
@@ -552,7 +491,6 @@ function showToast(msg) {
 document.addEventListener('DOMContentLoaded', function () {
   updateCartCount();
 
-  // Carruseles de productos
   document.querySelectorAll('.prod-carousel').forEach(el => {
     let images = [];
     try { images = JSON.parse(el.getAttribute('data-images') || '[]'); } catch(e){}
@@ -580,75 +518,29 @@ document.addEventListener('DOMContentLoaded', function () {
     el.querySelector('.left')?.addEventListener('click', (e) => { e.stopPropagation(); show(idx - 1); });
     el.querySelector('.right')?.addEventListener('click', (e) => { e.stopPropagation(); show(idx + 1); });
     mainImg?.addEventListener('click', () => openModal(images[idx]));
-    
-    el.changeImageBySrc = function(src) {
-      if (!src) return;
-      const foundIdx = images.indexOf(src);
-      if (foundIdx !== -1) {
-        show(foundIdx);
-      } else {
-        if (mainImg) mainImg.src = src;
-      }
-    };
-  });
-
-  // Manejo de cambio de Presentaciones
-  document.querySelectorAll('.tier-select').forEach(select => {
-    select.addEventListener('change', function() {
-      const card = this.closest('.oferta-card');
-      if (!card) return;
-
-      const opt = this.options[this.selectedIndex];
-      const newPrice = parseFloat(opt.dataset.price || 0);
-      const tierLabel = opt.dataset.label || '';
-      const tierImage = opt.dataset.image || '';
-
-      const priceDisplay = card.querySelector('.price-display');
-      if (priceDisplay) {
-        priceDisplay.textContent = '$' + newPrice.toFixed(2);
-      }
-
-      const btn = card.querySelector('.add-to-cart');
-      if (btn) {
-        btn.dataset.price = newPrice;
-        btn.dataset.tierLabel = tierLabel !== 'Unidad base' ? tierLabel : '';
-      }
-
-      if (tierImage) {
-        const carousel = card.querySelector('.prod-carousel');
-        if (carousel && typeof carousel.changeImageBySrc === 'function') {
-          carousel.changeImageBySrc(tierImage);
-        }
-      }
-    });
   });
 });
 
-// Evento Agregar al Carrito
 document.addEventListener('click', function(e){
   const btn = e.target.closest('.add-to-cart');
   if(!btn || btn.disabled) return;
 
   const id = btn.dataset.id;
-  const baseName = btn.dataset.name;
+  const name = btn.dataset.name;
   const price = parseFloat(btn.dataset.price || 0);
-  const tierLabel = btn.dataset.tierLabel || '';
-  
-  const fullName = tierLabel ? `${baseName} (${tierLabel})` : baseName;
-  const cartKey = tierLabel ? `${id}_${tierLabel}` : `${id}`;
 
   const cart = JSON.parse(localStorage.getItem('cart_v1') || '[]');
-  const existing = cart.find(i => (i.cartKey || i.id) == cartKey);
+  const existing = cart.find(i => i.id == id);
   
   if(existing) {
     existing.qty += 1;
   } else {
-    cart.push({ id, cartKey, name: fullName, price, qty: 1 });
+    cart.push({ id, name, price, qty: 1 });
   }
 
   localStorage.setItem('cart_v1', JSON.stringify(cart));
   updateCartCount();
-  showToast(`✔ "${fullName}" agregado al carrito`);
+  showToast(`✔ "${name}" agregado al carrito`);
 });
 
 function openModal(src) {
