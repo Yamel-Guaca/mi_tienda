@@ -67,7 +67,7 @@ if (isset($_GET['action'])) {
         exit;
     }
 
-    // ENDPOINT: CONSULTAR SI LLEGÓ TRANSFERENCIA BANCARIA POR SMS (SOPORTA ABONOS PARCIALES Y PAGO TOTAL)
+    // ENDPOINT: CONSULTAR SI LLEGÓ TRANSFERENCIA BANCARIA POR SMS (SOPORTA ABONOS PARCIALES, PAGO TOTAL E IDs IGNORADOS)
     if ($_GET['action'] === 'check_virtual_payment') {
         header('Content-Type: application/json');
         try {
@@ -76,6 +76,25 @@ if (isset($_GET['action'])) {
                 echo json_encode(['found' => false]);
                 exit;
             }
+
+            // IDs ignorados manualmente por el cajero (cuando pertenecen a otra sucursal)
+            $ignoreRaw = trim($_GET['ignore_ids'] ?? '');
+            $ignoreIds = [];
+            if ($ignoreRaw !== '') {
+                foreach (explode(',', $ignoreRaw) as $rawId) {
+                    $cleanId = (int)$rawId;
+                    if ($cleanId > 0) $ignoreIds[] = $cleanId;
+                }
+            }
+
+            $ignoreSql = '';
+            $params = [$expectedAmount];
+            if (!empty($ignoreIds)) {
+                $placeholders = implode(',', array_fill(0, count($ignoreIds), '?'));
+                $ignoreSql = " AND id NOT IN ($placeholders) ";
+                $params = array_merge($params, $ignoreIds);
+            }
+
             $stmt = $pdo->prepare("
                 SELECT id, sender_name, amount, transfer_time
                 FROM bank_transfers
@@ -83,10 +102,11 @@ if (isset($_GET['action'])) {
                   AND amount > 0
                   AND amount <= (? + 1)
                   AND created_at >= (NOW() - INTERVAL 10 MINUTE)
+                  {$ignoreSql}
                 ORDER BY id DESC
                 LIMIT 1
             ");
-            $stmt->execute([$expectedAmount]);
+            $stmt->execute($params);
             $transfer = $stmt->fetch(PDO::FETCH_ASSOC);
 
             echo json_encode([
@@ -361,7 +381,7 @@ if($action==='sell'&&$_SERVER['REQUEST_METHOD']==='POST'){
                 // Seguridad en servidor: Pago Virtual solo se acepta si viene respaldado por SMS bancario real
                 if ($method === 'pago virtual' || $method === 'virtual') {
                     if ($verifiedVirtualAmount <= 0 || abs($amt - $verifiedVirtualAmount) > 1) {
-                        throw new RuntimeException('El Pago Virtual no está validado por una transferencia bancaria.');
+                        throw new RuntimeException('El Pago Virtual no está validado o ya fue reclamado por otra sucursal.');
                     }
                     $amt = $verifiedVirtualAmount;
                 }
@@ -389,10 +409,17 @@ if($action==='sell'&&$_SERVER['REQUEST_METHOD']==='POST'){
                 throw new RuntimeException('Pago insuficiente. Total: $'.number_format($total,2,',','.').' / Pagado: $'.number_format($totalCovered,2,',','.'));
             }
 
-            // MARCAR TRANSFERENCIA BANCARIA COMO USADA
+            // MARCAR TRANSFERENCIA BANCARIA COMO USADA Y ESTAMPAR LA SUCURSAL QUE LA COBRÓ
             if ($bankTransferId > 0 && $verifiedVirtualAmount > 0) {
-                $stmt = $pdo->prepare("UPDATE bank_transfers SET status = 'usado', order_id = ? WHERE id = ? AND status = 'disponible'");
-                $stmt->execute([$orderId, $bankTransferId]);
+                $stmt = $pdo->prepare("
+                    UPDATE bank_transfers
+                    SET status = 'usado', order_id = ?, branch_id = ?
+                    WHERE id = ? AND status = 'disponible'
+                ");
+                $stmt->execute([$orderId, $currentBranchId, $bankTransferId]);
+                if ($stmt->rowCount() !== 1) {
+                    throw new RuntimeException('Esta transferencia ya fue tomada por otra caja o sucursal.');
+                }
             }
 
             $stmt=$pdo->prepare("UPDATE orders SET total=? WHERE id=?");
@@ -684,6 +711,8 @@ header{display:flex;justify-content:space-between;align-items:center;background:
 .btn.secondary{background:#eee;color:#333}
 .error{color:#b00020;margin-top:6px;min-height:18px;font-weight:bold;font-size:13px}
 .transfer-alert{background:#dcfce7;border:1px solid #86efac;color:#166534;padding:8px 10px;border-radius:6px;font-size:13px;font-weight:bold;margin-top:8px;display:none}
+.btn-ignore-transfer{margin-top:6px;background:#dc2626;color:#ffffff;border:none;padding:6px 10px;border-radius:5px;font-size:12px;font-weight:bold;cursor:pointer;width:100%;display:block}
+.btn-ignore-transfer:hover{background:#b91c1c}
 .virtual-waiting-hint{font-size:12px;color:#0284c7;background:#e0f2fe;border:1px solid #bae6fd;padding:6px 10px;border-radius:6px;margin-bottom:10px;font-weight:600}
 
 /* MODALES CLIENTE */
@@ -1087,18 +1116,63 @@ function playPaymentApprovedSound() {
 
 /* ============================================================
    ESCUCHA AUTOMÁTICA DE TRANSFERENCIAS BANCARIAS (SMS)
-   - Primero descarta Pago Virtual (abono parcial o pago total)
-   - Bloquea edición manual del Pago Virtual
+   - Soporta cuenta única compartida entre sucursales
+   - Permite ignorar una transferencia si pertenece a otra sucursal
    - Emite timbre y lee en voz alta remitente y monto
    - Si cubre el 100%, cierra e imprime tras terminar la locución
-   - Si es abono parcial, deja el saldo pendiente para que el cajero ingrese el efectivo
+   - Si es abono parcial, deja el saldo pendiente para cobrar en efectivo
 ============================================================ */
 let virtualCheckInterval = null;
 let detectedTransferId = null;
+let autoConfirmTimeout = null;
+let ignoredTransferIds = [];
 
-function startVirtualPaymentListener() {
+function ignoreDetectedTransfer() {
+    if (autoConfirmTimeout) {
+        clearTimeout(autoConfirmTimeout);
+        autoConfirmTimeout = null;
+    }
+    if ('speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+    }
+
+    if (detectedTransferId !== null && !ignoredTransferIds.includes(detectedTransferId)) {
+        ignoredTransferIds.push(detectedTransferId);
+    }
+
+    detectedTransferId = null;
+
+    const transferInput = document.getElementById('bank-transfer-id-input');
+    if (transferInput) transferInput.value = '';
+
+    const virtInput = document.getElementById('pay-input-Pago Virtual');
+    if (virtInput) {
+        virtInput.value = '';
+        virtInput.classList.remove('virtual-verified');
+    }
+
+    const alertBox = document.getElementById('cp-transfer-alert');
+    if (alertBox) {
+        alertBox.style.display = 'none';
+        alertBox.innerHTML = '';
+    }
+
+    const hintBox = document.getElementById('virtual-status-hint');
+    if (hintBox) {
+        hintBox.style.display = 'block';
+        hintBox.textContent = '📡 Transferencia ignorada. Esperando el pago de tu cliente...';
+    }
+
+    updatePayTotals();
+    startVirtualPaymentListener(true);
+}
+
+function startVirtualPaymentListener(keepIgnored = false) {
     stopVirtualPaymentListener();
     detectedTransferId = null;
+    if (!keepIgnored) {
+        ignoredTransferIds = [];
+    }
 
     const transferInput = document.getElementById('bank-transfer-id-input');
     const alertBox = document.getElementById('cp-transfer-alert');
@@ -1106,9 +1180,9 @@ function startVirtualPaymentListener() {
     if (transferInput) transferInput.value = '';
     if (alertBox) {
         alertBox.style.display = 'none';
-        alertBox.textContent = '';
+        alertBox.innerHTML = '';
     }
-    if (hintBox) {
+    if (hintBox && !keepIgnored) {
         hintBox.style.display = 'block';
         hintBox.textContent = '📡 Esperando transferencia bancaria (Pago Virtual bloqueado a edición manual)...';
     }
@@ -1124,12 +1198,14 @@ function startVirtualPaymentListener() {
 
         if (amountToVerify <= 0) return;
 
-        fetch(`pos.php?action=check_virtual_payment&amount=${amountToVerify}`)
+        const ignoreParam = ignoredTransferIds.length > 0 ? `&ignore_ids=${ignoredTransferIds.join(',')}` : '';
+
+        fetch(`pos.php?action=check_virtual_payment&amount=${amountToVerify}${ignoreParam}`)
             .then(r => r.json())
             .then(data => {
                 if (data.found && data.transfer && detectedTransferId === null) {
-                    detectedTransferId = data.transfer.id;
-                    if (transferInput) transferInput.value = data.transfer.id;
+                    detectedTransferId = Number(data.transfer.id);
+                    if (transferInput) transferInput.value = detectedTransferId;
 
                     const transferAmt = Number(data.transfer.amount) || 0;
 
@@ -1152,22 +1228,27 @@ function startVirtualPaymentListener() {
 
                     if (alertBox) {
                         alertBox.style.display = 'block';
-                        if (isPartial) {
-                            alertBox.textContent = `✅ Abono virtual aprobado: ${data.transfer.sender_name} envió $${transferAmt.toLocaleString('es-CO')}. Falta cobrar $${pendingAfterVirtual.toLocaleString('es-CO')} en efectivo.`;
-                        } else {
-                            alertBox.textContent = `✅ Pago total aprobado: ${data.transfer.sender_name} envió $${transferAmt.toLocaleString('es-CO')} (${data.transfer.transfer_time})`;
-                        }
+                        const msgText = isPartial
+                            ? `✅ Abono virtual aprobado: ${escapeHtml(data.transfer.sender_name)} envió $${transferAmt.toLocaleString('es-CO')}. Falta cobrar $${pendingAfterVirtual.toLocaleString('es-CO')} en efectivo.`
+                            : `✅ Pago total aprobado: ${escapeHtml(data.transfer.sender_name)} envió $${transferAmt.toLocaleString('es-CO')} (${escapeHtml(data.transfer.transfer_time)})`;
+
+                        alertBox.innerHTML = `<div>${msgText}</div>
+                            <button type="button" class="btn-ignore-transfer" onclick="ignoreDetectedTransfer()">✕ No es mi cliente (Ignorar y seguir esperando)</button>`;
                     }
 
                     if (hintBox) {
                         hintBox.style.display = 'none';
                     }
 
-                    // Si cubrió el total completo de la factura, espera 3.2s para que termine la voz y cierra/imprime
+                    // Si cubrió el total completo de la factura, espera 4.2s (para la voz y opción de ignorar) y cierra/imprime
                     const confirmBtn = document.getElementById('cp-confirm');
                     if (!isPartial && confirmBtn && !confirmBtn.disabled) {
                         stopVirtualPaymentListener();
-                        setTimeout(() => confirmBtn.click(), 3200);
+                        autoConfirmTimeout = setTimeout(() => {
+                            if (detectedTransferId !== null && !confirmBtn.disabled) {
+                                confirmBtn.click();
+                            }
+                        }, 4200);
                     } else {
                         // Si fue abono parcial, enfoca automáticamente la casilla de Efectivo Recibido para ingresar el billete
                         stopVirtualPaymentListener();
@@ -1187,6 +1268,10 @@ function stopVirtualPaymentListener() {
     if (virtualCheckInterval) {
         clearInterval(virtualCheckInterval);
         virtualCheckInterval = null;
+    }
+    if (autoConfirmTimeout) {
+        clearTimeout(autoConfirmTimeout);
+        autoConfirmTimeout = null;
     }
 }
 
@@ -1824,7 +1909,7 @@ function updatePayTotals() {
         updatePayTotals();
         
         // Inicia escucha de transferencias bancarias al abrir el cobro
-        startVirtualPaymentListener();
+        startVirtualPaymentListener(false);
         
         const firstCash = document.getElementById('pay-input-efectivo');
         if (firstCash) firstCash.focus();
@@ -1849,6 +1934,7 @@ function updatePayTotals() {
 
     cancelBtn.addEventListener('click', () => {
         stopVirtualPaymentListener();
+        if ('speechSynthesis' in window) window.speechSynthesis.cancel();
         panel.style.display = 'none';
         panel.setAttribute('aria-hidden', 'true');
         document.getElementById('cp-error').textContent = '';
