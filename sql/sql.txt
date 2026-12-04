@@ -446,6 +446,177 @@ CREATE TABLE bank_transfers (
 );
 
 
+ALTER TABLE bank_transfers
+ADD COLUMN branch_id INT NULL AFTER order_id,
+ADD INDEX idx_branch_status (branch_id, status);
+
+
+
+
+...........todo hasta aqui cargado........versio 1.3
+
+
+
+
+
+
+Respuesta sobre el ID del producto eliminado
+No es recomendable ni seguro reutilizar el id de un producto eliminado (ni cambiar manualmente 
+un AUTO_INCREMENT en MySQL para rellenar huecos):
+
+Integridad histórica: Si el producto ID 15 (por ejemplo, Arroz Diana 500g) tuvo ventas en order_items, 
+compras o movimientos en inventory_movements, y luego le asignas el ID 15 a un producto nuevo 
+(Jabón Rey), todas las facturas viejas cambiarán su historial y los reportes contables mostrarán 
+que el mes pasado vendiste Jabón Rey en lugar de Arroz.
+
+Solución correcta ("Lista Negra" / Papelera): En lugar de hacer DELETE FROM products, 
+se agrega una columna deleted_at (borrado lógico o Soft Delete). Al presionar Eliminar, 
+el producto se marca como inactivo (active = 0) y se registra su fecha en deleted_at, 
+desapareciendo del catálogo principal y del POS, pero pasando a un recuadro de Productos 
+Eliminados (Lista Negra) desde donde puedes restaurarlo si fue un error.
+
+(Nota sobre el SKU: Aunque el id interno nunca debe reciclarse, si necesitas liberar 
+el código SKU de un producto en lista negra para usarlo en otro artículo nuevo, podemos 
+hacer que al enviarlo a lista negra su SKU quede respaldado o renombrado automáticamente).
+
+
+ALTER TABLE products
+ADD COLUMN deleted_at DATETIME NULL DEFAULT NULL AFTER active,
+ADD INDEX idx_products_deleted (deleted_at);
+
+
+
+
+
+otro
+
+
+
+
+
+ALTER TABLE order_items
+  ADD COLUMN unit_qty INT(11) NOT NULL DEFAULT 1 AFTER unit_label,
+  ADD COLUMN unit_cost DECIMAL(12,2) NOT NULL DEFAULT 0.00 AFTER price,
+  ADD COLUMN total_cost DECIMAL(12,2) NOT NULL DEFAULT 0.00 AFTER subtotal;
+
+
+  aparte eeeee
+
+
+
+
+  UPDATE order_items oi
+INNER JOIN products p ON p.id = oi.product_id
+LEFT JOIN product_prices pp_id ON pp_id.id = oi.tier_id
+LEFT JOIN (
+    SELECT 
+        product_id, 
+        unit_label, 
+        MAX(unit_level) AS unit_level, 
+        MAX(quantity) AS quantity, 
+        MAX(iva_percent) AS iva_percent
+    FROM product_prices
+    GROUP BY product_id, unit_label
+) pp_lbl ON pp_id.id IS NULL 
+    AND pp_lbl.product_id = oi.product_id 
+    AND pp_lbl.unit_label = oi.unit_label
+SET 
+    oi.unit_qty = GREATEST(
+        COALESCE(
+            pp_id.quantity,
+            pp_lbl.quantity,
+            CASE 
+                WHEN p.price > 0 AND oi.price > p.price THEN ROUND(oi.price / p.price)
+                ELSE 1
+            END,
+            1
+        ),
+        1
+    ),
+    oi.unit_cost = ROUND(
+        (
+            CASE 
+                WHEN COALESCE(pp_id.unit_level, pp_lbl.unit_level) = 'individual' 
+                     AND p.has_inner_units = 1 
+                     AND COALESCE(p.inner_unit_qty, 0) > 0 THEN
+                    (COALESCE(p.cost_initial, 0) / GREATEST(COALESCE(p.packaging_qty, 1), 1)) / p.inner_unit_qty
+                ELSE
+                    (COALESCE(p.cost_initial, 0) / GREATEST(COALESCE(p.packaging_qty, 1), 1))
+            END
+            * GREATEST(
+                COALESCE(
+                    pp_id.quantity,
+                    pp_lbl.quantity,
+                    CASE 
+                        WHEN p.price > 0 AND oi.price > p.price THEN ROUND(oi.price / p.price)
+                        ELSE 1
+                    END,
+                    1
+                ),
+                1
+            )
+            * (1 + (
+                CASE 
+                    WHEN COALESCE(pp_id.iva_percent, pp_lbl.iva_percent, 0) > 0 
+                        THEN COALESCE(pp_id.iva_percent, pp_lbl.iva_percent)
+                    ELSE COALESCE(p.iva_percent, 0) 
+                END / 100
+            ))
+        ),
+        2
+    ),
+    oi.total_cost = ROUND(
+        (
+            CASE 
+                WHEN COALESCE(pp_id.unit_level, pp_lbl.unit_level) = 'individual' 
+                     AND p.has_inner_units = 1 
+                     AND COALESCE(p.inner_unit_qty, 0) > 0 THEN
+                    (COALESCE(p.cost_initial, 0) / GREATEST(COALESCE(p.packaging_qty, 1), 1)) / p.inner_unit_qty
+                ELSE
+                    (COALESCE(p.cost_initial, 0) / GREATEST(COALESCE(p.packaging_qty, 1), 1))
+            END
+            * GREATEST(
+                COALESCE(
+                    pp_id.quantity,
+                    pp_lbl.quantity,
+                    CASE 
+                        WHEN p.price > 0 AND oi.price > p.price THEN ROUND(oi.price / p.price)
+                        ELSE 1
+                    END,
+                    1
+                ),
+                1
+            )
+            * (1 + (
+                CASE 
+                    WHEN COALESCE(pp_id.iva_percent, pp_lbl.iva_percent, 0) > 0 
+                        THEN COALESCE(pp_id.iva_percent, pp_lbl.iva_percent)
+                    ELSE COALESCE(p.iva_percent, 0) 
+                END / 100
+            ))
+        ) * oi.quantity,
+        2
+    )
+WHERE oi.total_cost = 0;
+
+
+
+
+
+
+otroooooo
+ALTER TABLE product_prices
+  ADD COLUMN active TINYINT(1) NOT NULL DEFAULT 1 AFTER image_id;
+
+
+
+
+
+...........todo hasta aqui cargado........versio 1.4
+
+
+
+
 
 
 

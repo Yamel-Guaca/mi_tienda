@@ -178,6 +178,8 @@ try {
     <a href="/mi_tienda/admin/cierre_corresponsal.php" class="quick-btn quick-btn-success">Cierre Corresponsal</a>
     <a href="/mi_tienda/admin/reporte_corresponsal.php" class="quick-btn quick-btn-success">Reporte Corresponsal</a>
     <a href="/mi_tienda/admin/banners.php" class="quick-btn quick-btn-success">Fotos del Banner Carrusel</a>
+    <a href="/mi_tienda/admin/reporte_transferencias.php" class="quick-btn quick-btn-success"> Auditoría de Pagos Virtuales</a>
+    
     
 </div>
 

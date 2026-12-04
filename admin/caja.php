@@ -88,9 +88,21 @@ $stmtVentasSesion = $pdo->prepare("
       AND created_at BETWEEN ? AND ?
 ");
 
-// Preparar consulta para pagos virtuales / electrónicos (excluye efectivo y ventas canceladas)
+// Preparar consulta para pagos virtuales / electrónicos (suma p.amount = valor aplicado a la venta)
 $stmtVirtual = $pdo->prepare("
     SELECT COALESCE(SUM(p.amount),0) 
+    FROM payments p
+    JOIN orders o ON o.id = p.order_id
+    WHERE LOWER(p.method) != 'efectivo'
+      AND p.status = 'completado'
+      AND o.status != 'cancelado'
+      AND o.created_at BETWEEN ? AND ?
+      AND o.branch_id = ?
+");
+
+// Preparar consulta para vueltos entregados en efectivo por picos de transferencias
+$stmtVirtualChange = $pdo->prepare("
+    SELECT COALESCE(SUM(p.change_given),0) 
     FROM payments p
     JOIN orders o ON o.id = p.order_id
     WHERE LOWER(p.method) != 'efectivo'
@@ -122,6 +134,7 @@ $stmtCompras = $pdo->prepare("
 $reportSession = null;
 $reportVentas  = 0;
 $reportVirtualPayments = 0;
+$reportVirtualCashChange = 0;
 $reportGastos = 0;
 $reportCompras = 0;
 
@@ -172,6 +185,9 @@ if ($action === 'close' && $currentSession) {
     $stmtVirtual->execute([$openedAt, $closedAt, $currentBranchId]);
     $reportVirtualPayments = (float)$stmtVirtual->fetchColumn();
 
+    $stmtVirtualChange->execute([$openedAt, $closedAt, $currentBranchId]);
+    $reportVirtualCashChange = (float)$stmtVirtualChange->fetchColumn();
+
     $stmtGastos->execute([$currentBranchId, $openedAt, $closedAt]);
     $reportGastos = (float)$stmtGastos->fetchColumn();
 
@@ -191,6 +207,9 @@ if ($currentSession && !$reportSession) {
 
     $stmtVirtual->execute([$defaultOpenedAt, $defaultClosedAt, $currentBranchId]);
     $reportVirtualPayments = (float)$stmtVirtual->fetchColumn();
+
+    $stmtVirtualChange->execute([$defaultOpenedAt, $defaultClosedAt, $currentBranchId]);
+    $reportVirtualCashChange = (float)$stmtVirtualChange->fetchColumn();
 
     $stmtGastos->execute([$currentBranchId, $defaultOpenedAt, $defaultClosedAt]);
     $reportGastos = (float)$stmtGastos->fetchColumn();
@@ -232,9 +251,9 @@ $sessions = $stmt->fetchAll(PDO::FETCH_ASSOC);
     body { font-family: Arial; background:#f4f4f4; margin:0; padding:0; }
     header { background:#0a6; color:#fff; padding:12px 20px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; }
     .branch { font-size:14px; opacity:0.9; }
-    .container { max-width:1100px; margin:20px auto; background:#fff; padding:20px; border-radius:8px; }
+    .container { max-width:1180px; margin:20px auto; background:#fff; padding:20px; border-radius:8px; }
     table { width:100%; border-collapse:collapse; margin-top:20px; position:relative; }
-    th, td { padding:10px; border-bottom:1px solid #ddd; text-align:center; position:relative; }
+    th, td { padding:10px; border-bottom:1px solid #ddd; text-align:center; position:relative; font-size:13px; }
     th { background:#eee; }
     .msg { background:#dff0d8; padding:10px; border-radius:6px; margin-bottom:10px; }
     input { padding:6px; width:100%; box-sizing:border-box; }
@@ -242,6 +261,7 @@ $sessions = $stmt->fetchAll(PDO::FETCH_ASSOC);
     .report { background:#fff; padding:16px; border:1px solid #ccc; margin-top:20px; border-radius:6px; }
     .report h4 { margin:0 0 10px 0; }
     .report .row { display:flex; justify-content:space-between; margin-bottom:6px; }
+    .pico-sub { display:block; font-size:11px; color:#d32f2f; font-weight:bold; }
 
     table tbody tr { position:relative; }
     table tbody tr::after {
@@ -461,7 +481,7 @@ document.addEventListener("DOMContentLoaded", () => {
         <button type="submit">Cerrar caja</button>
     </form>
 
-    <!-- Panel de diferencia/descudre -->
+    <!-- Panel de diferencia/descuadre -->
     <div id="diff-box" style="margin-top:15px; padding:12px; border:1px solid #ddd; border-radius:8px;">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
             <strong>Diferencia / Descuadre (cierre - apertura)</strong>
@@ -481,7 +501,12 @@ document.addEventListener("DOMContentLoaded", () => {
                 <div id="diff-valor">$0</div>
             </div>
         </div>
-        <small style="display:block; margin-top:8px; color:#666;">Para descuadre considerando ventas de la sesión, ver columna “Diferencia” en el historial.</small>
+        <?php if ($reportVirtualCashChange > 0): ?>
+            <small style="display:block; margin-top:8px; color:#b91c1c; font-weight:bold;">
+                Nota: En esta sesión se entregaron $<?= number_format($reportVirtualCashChange, 0, ",", ".") ?> en efectivo como vuelto por excedentes (picos) de transferencias (ya descontado automáticamente de la base esperada en gaveta).
+            </small>
+        <?php endif; ?>
+        <small style="display:block; margin-top:6px; color:#666;">Para descuadre considerando ventas de la sesión, ver columna “Diferencia” en el historial.</small>
     </div>
 
     <!-- Valores ocultos para lectura dinámica en JavaScript -->
@@ -500,6 +525,7 @@ if ($reportSession):
 
     $reportVentas = (float)$reportVentas;
     $reportVirtualPayments = (float)$reportVirtualPayments;
+    $reportVirtualCashChange = (float)$reportVirtualCashChange;
     $reportGastos = (float)$reportGastos;
     $reportCompras = (float)$reportCompras;
 
@@ -537,7 +563,13 @@ if ($reportSession):
         <tr><th>Cierre contado</th><td>$<?= number_format((float)$rep['closing_amount'],0,",",".") ?> (<?= htmlspecialchars($rep['closed_at']) ?>)</td></tr>
         <tr><th>Valor a retirar</th><td>$<?= number_format($valor_retirar,0,",",".") ?></td></tr>
         <tr><th>Ventas en la sesión</th><td>$<?= number_format($reportVentas,0,",",".") ?></td></tr>
-        <tr><th>Ventas virtuales en la sesión</th><td>$<?= number_format($reportVirtualPayments,0,",",".") ?></td></tr>
+        <tr><th>Ventas virtuales en la sesión (aplicadas)</th><td>$<?= number_format($reportVirtualPayments,0,",",".") ?></td></tr>
+        <?php if ($reportVirtualCashChange > 0): ?>
+        <tr>
+            <th style="color:#b91c1c;">↳ Vueltos entregados en efectivo (picos transf.)</th>
+            <td style="color:#b91c1c; font-weight:bold;">-$<?= number_format($reportVirtualCashChange,0,",",".") ?></td>
+        </tr>
+        <?php endif; ?>
         <tr><th>Gastos en la sesión</th><td>$<?= number_format($reportGastos,0,",",".") ?></td></tr>
         <tr><th>Compras en la sesión</th><td>$<?= number_format($reportCompras,0,",",".") ?></td></tr>
         <tr><th>Diferencia (efectivo + virtuales + gastos + compras - ventas)</th>
@@ -579,6 +611,7 @@ if ($reportSession):
                 <th>Abierta</th>
                 <th>Cerrada</th>
                 <th>Ventas</th>
+                <th>Virtuales</th>
                 <th>Gastos</th>
                 <th>Compras</th>
                 <th>Diferencia</th>
@@ -596,6 +629,9 @@ if ($reportSession):
 
                 $stmtVirtual->execute([$openedAt, $closedAt, $currentBranchId]);
                 $virtualSesion = (float)$stmtVirtual->fetchColumn();
+
+                $stmtVirtualChange->execute([$openedAt, $closedAt, $currentBranchId]);
+                $virtualChangeSesion = (float)$stmtVirtualChange->fetchColumn();
 
                 $stmtGastos->execute([$currentBranchId, $openedAt, $closedAt]);
                 $gastosSesion = (float)$stmtGastos->fetchColumn();
@@ -625,6 +661,12 @@ if ($reportSession):
                 <td><?= htmlspecialchars($s['opened_at']) ?></td>
                 <td><?= htmlspecialchars($s['closed_at'] ?: '-') ?></td>
                 <td><?= '$' . number_format($ventasSesion, 0, ",", ".") ?></td>
+                <td>
+                    <?= '$' . number_format($virtualSesion, 0, ",", ".") ?>
+                    <?php if ($virtualChangeSesion > 0): ?>
+                        <span class="pico-sub" title="Vueltos entregados en efectivo por excedentes de transferencias">Vuelto: -$<?= number_format($virtualChangeSesion, 0, ",", ".") ?></span>
+                    <?php endif; ?>
+                </td>
                 <td><?= '$' . number_format($gastosSesion, 0, ",", ".") ?></td>
                 <td><?= '$' . number_format($comprasSesion, 0, ",", ".") ?></td>
                 <td><?= $diffTexto ?></td>

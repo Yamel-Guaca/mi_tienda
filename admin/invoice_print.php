@@ -1,15 +1,45 @@
 <?php
 // admin/invoice_print.php
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
+ini_set('display_errors', 0);
+ini_set('display_startup_errors', 0);
 error_reporting(E_ALL);
-
-session_start();
 
 require_once __DIR__ . '/../includes/auth_functions.php';
 require_once __DIR__ . '/../includes/db.php';
 
+// Exigir sesión iniciada de Administrador (1) o Cajero (3)
+require_role([1, 3]);
+
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+
+// Cabeceras de seguridad HTTP
+header('X-Frame-Options: SAMEORIGIN');
+header('X-Content-Type-Options: nosniff');
+header('Referrer-Policy: same-origin');
+header('Permissions-Policy: geolocation=(), microphone=(), camera=()');
+
 $pdo = DB::getConnection();
+
+$userRole        = (int)($_SESSION['user']['role_id'] ?? $_SESSION['role_id'] ?? 3);
+$currentBranchId = (int)($_SESSION['branch_id'] ?? 0);
+$isAdmin         = ($userRole === 1);
+
+if (!$isAdmin && $currentBranchId <= 0) {
+    http_response_code(403);
+    exit('No hay sucursal asignada en la sesión.');
+}
+
+// Validar que la URL del logotipo sea segura (ruta relativa o http/https)
+function safeMediaUrl(?string $url): string {
+    $url = trim((string)$url);
+    if ($url === '') return '';
+    if (preg_match('#^(https?://|/)#i', $url) || !preg_match('#^[a-z][a-z0-9+.-]*:#i', $url)) {
+        return $url;
+    }
+    return '';
+}
 
 // --- Sincronización de Zona Horaria ---
 date_default_timezone_set('America/Bogota'); 
@@ -18,7 +48,8 @@ $fecha = new DateTime();
 $offset = $fecha->format('P');
 
 try {
-    $pdo->exec("SET time_zone = '$offset';");
+    $stmtTz = $pdo->prepare("SET time_zone = ?");
+    $stmtTz->execute([$offset]);
 } catch (Exception $e) {}
 
 // --- Cargar configuración de la empresa desde settings si existe ---
@@ -32,7 +63,7 @@ $company = [
 ];
 
 try {
-    $stmtSet = $pdo->prepare("SELECT `key`, `value` FROM settings WHERE `key` IN ('company_name','company_nit','company_address','company_legend','company_logo','company_phone') ");
+    $stmtSet = $pdo->prepare("SELECT `key`, `value` FROM settings WHERE `key` IN ('company_name','company_nit','company_address','company_legend','company_logo','company_phone')");
     $stmtSet->execute();
     $rows = $stmtSet->fetchAll(PDO::FETCH_ASSOC);
     foreach ($rows as $r) {
@@ -52,6 +83,11 @@ $sessionId  = isset($_GET['session_id']) ? intval($_GET['session_id']) : 0;
 $orderId    = isset($_GET['order_id']) ? intval($_GET['order_id']) : 0;
 $gastoId    = isset($_GET['gasto_id']) ? intval($_GET['gasto_id']) : 0;
 $purchaseId = isset($_GET['purchase_id']) ? intval($_GET['purchase_id']) : 0;
+
+if ($sessionId <= 0 && $orderId <= 0 && $gastoId <= 0 && $purchaseId <= 0) {
+    http_response_code(400);
+    exit('Documento no especificado.');
+}
 
 $cart = [];
 $invoiceData = [
@@ -84,19 +120,19 @@ if ($gastoId > 0) {
     $g = $stmt->fetch(PDO::FETCH_ASSOC);
 
     if (!$g) {
-        echo "Gasto no encontrado.";
-        exit;
+        http_response_code(404);
+        exit('Gasto no encontrado.');
     }
 
-    if (($g['branch_id'] ?? null) != ($_SESSION['branch_id'] ?? null) && ($_SESSION['user']['role_id'] ?? 0) != 1) {
-        echo "Acceso denegado.";
-        exit;
+    if (!$isAdmin && (int)($g['branch_id'] ?? 0) !== $currentBranchId) {
+        http_response_code(403);
+        exit('Acceso denegado.');
     }
 
     if (!empty($g['branch_id'])) {
         try {
             $stmtBranchG = $pdo->prepare("SELECT * FROM branches WHERE id = ? LIMIT 1");
-            $stmtBranchG->execute([$g['branch_id']]);
+            $stmtBranchG->execute([(int)$g['branch_id']]);
             $branchForGasto = $stmtBranchG->fetch(PDO::FETCH_ASSOC);
             if ($branchForGasto) {
                 $company['name']    = $branchForGasto['name'] ?? $company['name'];
@@ -109,15 +145,16 @@ if ($gastoId > 0) {
         } catch (Exception $e) {}
     }
 
+    $logoSafe = safeMediaUrl($company['logo']);
     $fmt = function($v){ return '$' . number_format(floatval($v), 0, ",", "."); };
 
     ob_start();
     ?>
     <!doctype html>
-    <html>
+    <html lang="es">
     <head>
       <meta charset="utf-8">
-      <title>Reimpresión Gasto #<?= htmlspecialchars($g['id']) ?></title>
+      <title>Reimpresión Gasto #<?= htmlspecialchars((string)$g['id']) ?></title>
       <style>
         body{font-family:monospace;font-size:12px;color:#000;font-weight:700;margin:0;padding:10px;}
         .ticket{max-width:320px;margin:0 auto;}
@@ -132,8 +169,8 @@ if ($gastoId > 0) {
     </head>
     <body>
       <div class="ticket">
-        <?php if (!empty($company['logo'])): ?>
-          <div style="text-align:center;margin-bottom:6px;"><img src="<?= htmlspecialchars($company['logo']) ?>" alt="Logo" style="max-width:160px;max-height:60px;"></div>
+        <?php if ($logoSafe !== ''): ?>
+          <div style="text-align:center;margin-bottom:6px;"><img src="<?= htmlspecialchars($logoSafe) ?>" alt="Logo" style="max-width:160px;max-height:60px;"></div>
         <?php endif; ?>
         <div class="center" style="font-weight:900;font-size:14px;"><?= htmlspecialchars($company['name']) ?></div>
         <div class="center" style="font-weight:900;font-size:11px;">NIT: <?= htmlspecialchars($company['nit']) ?></div>
@@ -145,14 +182,14 @@ if ($gastoId > 0) {
         <div class="sep"></div>
 
         <div class="center">Reimpresión de Gasto</div>
-        <div class="row"><div class="label">ID</div><div class="value"><?= htmlspecialchars($g['id']) ?></div></div>
-        <div class="row"><div class="label">Usuario</div><div class="value"><?= htmlspecialchars($g['usuario_nombre']) ?></div></div>
-        <div class="row"><div class="label">Sucursal</div><div class="value"><?= htmlspecialchars($g['branch_name']) ?></div></div>
-        <div class="row"><div class="label">Fecha</div><div class="value"><?= htmlspecialchars($g['fecha'].' '.$g['hora']) ?></div></div>
-        <div class="row"><div class="label">Valor</div><div class="value"><?= $fmt($g['valor']) ?></div></div>
-        <div class="row"><div class="label">Descripción</div><div class="value"><?= htmlspecialchars($g['descripcion']) ?></div></div>
+        <div class="row"><div class="label">ID</div><div class="value"><?= htmlspecialchars((string)$g['id']) ?></div></div>
+        <div class="row"><div class="label">Usuario</div><div class="value"><?= htmlspecialchars((string)($g['usuario_nombre'] ?? '')) ?></div></div>
+        <div class="row"><div class="label">Sucursal</div><div class="value"><?= htmlspecialchars((string)($g['branch_name'] ?? '')) ?></div></div>
+        <div class="row"><div class="label">Fecha</div><div class="value"><?= htmlspecialchars(trim(($g['fecha'] ?? '').' '.($g['hora'] ?? ''))) ?></div></div>
+        <div class="row"><div class="label">Valor</div><div class="value"><?= $fmt($g['valor'] ?? 0) ?></div></div>
+        <div class="row"><div class="label">Descripción</div><div class="value"><?= htmlspecialchars((string)($g['descripcion'] ?? '')) ?></div></div>
         <?php if (!empty($g['referencia'])): ?>
-        <div class="row"><div class="label">Referencia</div><div class="value"><?= htmlspecialchars($g['referencia']) ?></div></div>
+        <div class="row"><div class="label">Referencia</div><div class="value"><?= htmlspecialchars((string)$g['referencia']) ?></div></div>
         <?php endif; ?>
         <?php if (!empty($g['anulado'])): ?>
         <div class="sep"></div>
@@ -198,19 +235,19 @@ if ($purchaseId > 0) {
     $pur = $stmtP->fetch(PDO::FETCH_ASSOC);
 
     if (!$pur) {
-        echo "Compra a proveedor no encontrada.";
-        exit;
+        http_response_code(404);
+        exit('Compra a proveedor no encontrada.');
     }
 
-    if (($pur['branch_id'] ?? null) != ($_SESSION['branch_id'] ?? null) && ($_SESSION['user']['role_id'] ?? 0) != 1) {
-        echo "Acceso denegado.";
-        exit;
+    if (!$isAdmin && (int)($pur['branch_id'] ?? 0) !== $currentBranchId) {
+        http_response_code(403);
+        exit('Acceso denegado.');
     }
 
     if (!empty($pur['branch_id'])) {
         try {
             $stmtBranchP = $pdo->prepare("SELECT * FROM branches WHERE id = ? LIMIT 1");
-            $stmtBranchP->execute([$pur['branch_id']]);
+            $stmtBranchP->execute([(int)$pur['branch_id']]);
             $branchForPurchase = $stmtBranchP->fetch(PDO::FETCH_ASSOC);
             if ($branchForPurchase) {
                 $company['name']    = $branchForPurchase['name'] ?? $company['name'];
@@ -238,15 +275,16 @@ if ($purchaseId > 0) {
         $purchaseItems = [];
     }
 
+    $logoSafe = safeMediaUrl($company['logo']);
     $fmt = function($v){ return '$' . number_format(floatval($v), 0, ",", "."); };
 
     ob_start();
     ?>
     <!doctype html>
-    <html>
+    <html lang="es">
     <head>
       <meta charset="utf-8">
-      <title>Comprobante de Compra #<?= htmlspecialchars($pur['id']) ?></title>
+      <title>Comprobante de Compra #<?= htmlspecialchars((string)$pur['id']) ?></title>
       <style>
         body{font-family:monospace;font-size:12px;color:#000;font-weight:700;margin:0;padding:10px;}
         .ticket{max-width:320px;margin:0 auto;}
@@ -263,8 +301,8 @@ if ($purchaseId > 0) {
     </head>
     <body>
       <div class="ticket">
-        <?php if (!empty($company['logo'])): ?>
-          <div style="text-align:center;margin-bottom:6px;"><img src="<?= htmlspecialchars($company['logo']) ?>" alt="Logo" style="max-width:160px;max-height:60px;"></div>
+        <?php if ($logoSafe !== ''): ?>
+          <div style="text-align:center;margin-bottom:6px;"><img src="<?= htmlspecialchars($logoSafe) ?>" alt="Logo" style="max-width:160px;max-height:60px;"></div>
         <?php endif; ?>
         <div class="center" style="font-weight:900;font-size:14px;"><?= htmlspecialchars($company['name']) ?></div>
         <div class="center" style="font-weight:900;font-size:11px;">NIT: <?= htmlspecialchars($company['nit']) ?></div>
@@ -276,12 +314,12 @@ if ($purchaseId > 0) {
         <div class="sep"></div>
 
         <div class="center" style="font-size:13px;">COMPRA A PROVEEDOR</div>
-        <div class="row"><div class="label">Compra #</div><div class="value"><?= htmlspecialchars($pur['id']) ?></div></div>
-        <div class="row"><div class="label">Fecha</div><div class="value"><?= htmlspecialchars($pur['purchase_date'] ?? $pur['created_at'] ?? date('Y-m-d')) ?></div></div>
-        <div class="row"><div class="label">Usuario</div><div class="value"><?= htmlspecialchars($pur['usuario_nombre'] ?? 'N/A') ?></div></div>
-        <div class="row"><div class="label">Proveedor</div><div class="value"><?= htmlspecialchars($pur['supplier_name']) ?></div></div>
+        <div class="row"><div class="label">Compra #</div><div class="value"><?= htmlspecialchars((string)$pur['id']) ?></div></div>
+        <div class="row"><div class="label">Fecha</div><div class="value"><?= htmlspecialchars((string)($pur['purchase_date'] ?? $pur['created_at'] ?? date('Y-m-d'))) ?></div></div>
+        <div class="row"><div class="label">Usuario</div><div class="value"><?= htmlspecialchars((string)($pur['usuario_nombre'] ?? 'N/A')) ?></div></div>
+        <div class="row"><div class="label">Proveedor</div><div class="value"><?= htmlspecialchars((string)$pur['supplier_name']) ?></div></div>
         <?php if (!empty($pur['invoice_number'])): ?>
-        <div class="row"><div class="label">Fact. Ref.</div><div class="value"><?= htmlspecialchars($pur['invoice_number']) ?></div></div>
+        <div class="row"><div class="label">Fact. Ref.</div><div class="value"><?= htmlspecialchars((string)$pur['invoice_number']) ?></div></div>
         <?php endif; ?>
 
         <div class="sep"></div>
@@ -293,8 +331,8 @@ if ($purchaseId > 0) {
                 $qty = floatval($pi['total_units'] ?? $pi['qty_purchased'] ?? 1);
                 $unit = floatval($pi['unit_cost'] ?? 0);
                 $lineTotal = floatval($pi['line_total'] ?? ($qty * $unit));
-                $name = htmlspecialchars($pi['item_name']);
-                $nameShort = (mb_strlen($name) > 28) ? mb_substr($name, 0, 25) . '...' : $name;
+                $rawName = (string)($pi['item_name'] ?? 'Producto');
+                $nameShort = htmlspecialchars((mb_strlen($rawName) > 28) ? mb_substr($rawName, 0, 25) . '...' : $rawName);
             ?>
                 <tr>
                     <td><?= $qty ?>x</td>
@@ -334,7 +372,7 @@ if ($purchaseId > 0) {
 /* ===========================================================
    BLOQUE: Reporte de Cierre de Caja
    =========================================================== */
-$closureId = isset($_GET['session_id']) ? intval($_GET['session_id']) : 0;
+$closureId = $sessionId;
 if ($closureId > 0) {
     $stmt = $pdo->prepare("
       SELECT c.*, u.name AS user_name, b.name AS branch_name
@@ -347,13 +385,13 @@ if ($closureId > 0) {
     $stmt->execute([$closureId]);
     $c = $stmt->fetch(PDO::FETCH_ASSOC);
     if (!$c) {
-        echo "Cierre no encontrado.";
-        exit;
+        http_response_code(404);
+        exit('Cierre no encontrado.');
     }
 
-    if (($c['branch_id'] ?? null) != ($_SESSION['branch_id'] ?? null) && ($_SESSION['user']['role_id'] ?? 0) != 1) {
-        echo "Acceso denegado.";
-        exit;
+    if (!$isAdmin && (int)($c['branch_id'] ?? 0) !== $currentBranchId) {
+        http_response_code(403);
+        exit('Acceso denegado.');
     }
 
     $opening_at = $c['opened_at'] ?? $c['opening_at'] ?? $c['created_at'] ?? date('Y-m-d H:i:s');
@@ -362,7 +400,7 @@ if ($closureId > 0) {
     if (!empty($c['branch_id'])) {
         try {
             $stmtBranchC = $pdo->prepare("SELECT * FROM branches WHERE id = ? LIMIT 1");
-            $stmtBranchC->execute([$c['branch_id']]);
+            $stmtBranchC->execute([(int)$c['branch_id']]);
             $branchForClosure = $stmtBranchC->fetch(PDO::FETCH_ASSOC);
             if ($branchForClosure) {
                 $company['name']    = $branchForClosure['name'] ?? $company['name'];
@@ -379,10 +417,11 @@ if ($closureId > 0) {
       SELECT COALESCE(SUM(total),0) FROM orders
       WHERE branch_id = ? AND status != 'cancelado' AND created_at BETWEEN ? AND ?
     ");
-    $stmt->execute([$c['branch_id'], $opening_at, $closing_at]);
+    $stmt->execute([(int)$c['branch_id'], $opening_at, $closing_at]);
     $sales_total = floatval($stmt->fetchColumn());
 
     // --- FILTRADO CORREGIDO: EXCLUYE EFECTIVO Y FACTURAS CANCELADAS/ANULADAS ---
+    // Nota: p.amount contiene exactamente el valor aplicado a la venta (sin el pico devuelto)
     $stmt = $pdo->prepare("
       SELECT COALESCE(SUM(p.amount),0) FROM payments p
       INNER JOIN orders o ON o.id = p.order_id
@@ -392,8 +431,21 @@ if ($closureId > 0) {
         AND o.status != 'cancelado'
         AND o.created_at BETWEEN ? AND ?
     ");
-    $stmt->execute([$c['branch_id'], $opening_at, $closing_at]);
+    $stmt->execute([(int)$c['branch_id'], $opening_at, $closing_at]);
     $sales_virtual = floatval($stmt->fetchColumn());
+
+    // --- VUELTOS ENTREGADOS EN EFECTIVO POR PICOS DE TRANSFERENCIAS ---
+    $stmt = $pdo->prepare("
+      SELECT COALESCE(SUM(p.change_given),0) FROM payments p
+      INNER JOIN orders o ON o.id = p.order_id
+      WHERE o.branch_id = ? 
+        AND LOWER(p.method) != 'efectivo' 
+        AND p.status = 'completado' 
+        AND o.status != 'cancelado'
+        AND o.created_at BETWEEN ? AND ?
+    ");
+    $stmt->execute([(int)$c['branch_id'], $opening_at, $closing_at]);
+    $virtual_cash_change = floatval($stmt->fetchColumn());
 
     // --- FILTRADO: EXCLUIR GASTOS ADMINISTRATIVOS ---
     $stmt = $pdo->prepare("
@@ -404,7 +456,7 @@ if ($closureId > 0) {
         AND COALESCE(g.anulado, 0) = 0
         AND (g.tipo IS NULL OR g.tipo != 'administrativo')
     ");
-    $stmt->execute([$c['branch_id'], $opening_at, $closing_at]);
+    $stmt->execute([(int)$c['branch_id'], $opening_at, $closing_at]);
     $sales_expenses = floatval($stmt->fetchColumn());
 
     // --- Consulta de Compras durante la Sesión (sincronizada por created_at) ---
@@ -414,7 +466,7 @@ if ($closureId > 0) {
       WHERE branch_id = ? 
         AND created_at BETWEEN ? AND ?
     ");
-    $stmt->execute([$c['branch_id'], $opening_at, $closing_at]);
+    $stmt->execute([(int)$c['branch_id'], $opening_at, $closing_at]);
     $sales_purchases = floatval($stmt->fetchColumn());
 
     $opening_amount = floatval($c['opening_amount'] ?? 0);
@@ -425,17 +477,18 @@ if ($closureId > 0) {
     $fmt = function($v){ return '$' . number_format(floatval($v), 0, ",", "."); };
     $opening_display = htmlspecialchars($opening_at);
     $closing_display = htmlspecialchars($closing_at);
+    $logoSafe = safeMediaUrl($company['logo']);
 
-    // --- FÓRMULA DE DIFERENCIA CORREGIDA ---
+    // --- FÓRMULA DE DIFERENCIA ---
     $difference = $withdraw_amount + $sales_virtual + $sales_expenses + $sales_purchases - $sales_total;
 
     ob_start();
     ?>
     <!doctype html>
-    <html>
+    <html lang="es">
     <head>
       <meta charset="utf-8">
-      <title>Reporte de Cierre - Caja #<?= htmlspecialchars($c['id']) ?></title>
+      <title>Reporte de Cierre - Caja #<?= htmlspecialchars((string)$c['id']) ?></title>
       <meta name="viewport" content="width=device-width,initial-scale=1">
       <style>
         :root { --pad:8px; --small:11px; --mono: "Courier New", Courier, monospace; }
@@ -464,8 +517,8 @@ if ($closureId > 0) {
     </head>
     <body>
       <div class="ticket">
-        <?php if (!empty($company['logo'])): ?>
-          <div style="text-align:center;margin-bottom:6px;"><img src="<?= htmlspecialchars($company['logo']) ?>" alt="Logo" style="max-width:160px;max-height:60px;"></div>
+        <?php if ($logoSafe !== ''): ?>
+          <div style="text-align:center;margin-bottom:6px;"><img src="<?= htmlspecialchars($logoSafe) ?>" alt="Logo" style="max-width:160px;max-height:60px;"></div>
         <?php endif; ?>
         <div class="title"><?= htmlspecialchars($company['name']) ?></div>
         <div class="subtitle small">NIT: <?= htmlspecialchars($company['nit']) ?><br><?= htmlspecialchars($company['address']) ?></div>
@@ -476,10 +529,10 @@ if ($closureId > 0) {
         <div class="sep"></div>
 
         <div class="title">Reporte de Cierre</div>
-        <div class="subtitle">Caja #<?= htmlspecialchars($c['id']) ?></div>
+        <div class="subtitle">Caja #<?= htmlspecialchars((string)$c['id']) ?></div>
 
-        <div class="row"><div class="label">Usuario</div><div class="value"><?= htmlspecialchars($c['user_name']) ?></div></div>
-        <div class="row"><div class="label">Sucursal</div><div class="value"><?= htmlspecialchars($c['branch_name']) ?></div></div>
+        <div class="row"><div class="label">Usuario</div><div class="value"><?= htmlspecialchars((string)($c['user_name'] ?? '')) ?></div></div>
+        <div class="row"><div class="label">Sucursal</div><div class="value"><?= htmlspecialchars((string)($c['branch_name'] ?? '')) ?></div></div>
 
         <div class="sep"></div>
 
@@ -505,6 +558,9 @@ if ($closureId > 0) {
 
         <div class="row"><div class="label">Ventas en la sesión</div><div class="value"><?= $fmt($sales_total) ?></div></div>
         <div class="row"><div class="label">Ventas electrónicas/no ef.</div><div class="value"><?= $fmt($sales_virtual) ?></div></div>
+        <?php if ($virtual_cash_change > 0): ?>
+        <div class="row"><div class="label small">↳ Vueltos transf. (efect.)</div><div class="value small">-<?= $fmt($virtual_cash_change) ?></div></div>
+        <?php endif; ?>
         <div class="row"><div class="label">Gastos en la sesión</div><div class="value"><?= $fmt($sales_expenses) ?></div></div>
         <div class="row"><div class="label">Compras en la sesión</div><div class="value"><?= $fmt($sales_purchases) ?></div></div>
 
@@ -569,74 +625,66 @@ if ($orderId > 0) {
         $orderRow = false;
     }
 
-    if ($orderRow) {
-        $invoiceData['number']           = 'O' . $orderRow['id'];
-        $invoiceData['date']             = $orderRow['created_at'];
-        $invoiceData['cashier']          = $orderRow['cashier_name'] ?: $invoiceData['cashier'];
-        $invoiceData['customer_name']    = $orderRow['customer_name'];
-        $invoiceData['customer_doc_type']= $orderRow['customer_doc_type'];
-        $invoiceData['customer_doc_num'] = $orderRow['customer_doc_num'];
-        $invoiceData['customer_phone']   = $orderRow['customer_phone'];
-        $invoiceData['customer_email']   = $orderRow['customer_email'];
-        $invoiceData['customer_address'] = $orderRow['customer_address'];
-        $branchIdForQr                   = $orderRow['branch_id'] ?? null;
+    if (!$orderRow) {
+        http_response_code(404);
+        exit('Factura no encontrada.');
+    }
 
-        if (!empty($branchIdForQr)) {
-            try {
-                $stmtBranchO = $pdo->prepare("SELECT * FROM branches WHERE id = ? LIMIT 1");
-                $stmtBranchO->execute([$branchIdForQr]);
-                $branchForOrder = $stmtBranchO->fetch(PDO::FETCH_ASSOC);
-                if ($branchForOrder) {
-                    $company['name']    = $branchForOrder['name'] ?? $company['name'];
-                    $company['nit']     = $branchForOrder['nit'] ?? $company['nit'];
-                    $company['address'] = $branchForOrder['address'] ?? $company['address'];
-                    $company['phone']   = $branchForOrder['phone'] ?? $company['phone'];
-                    $company['logo']    = $branchForOrder['company_logo'] ?? $company['logo'];
-                    $company['legend']  = $branchForOrder['invoice_legend'] ?? $company['legend'];
-                    $taxRate            = isset($branchForOrder['tax_rate']) ? floatval($branchForOrder['tax_rate']) : 0.0;
-                }
-            } catch (Exception $e) {}
-        }
+    // Aislar consulta por sucursal para cajeros (previene IDOR entre sedes)
+    if (!$isAdmin && (int)($orderRow['branch_id'] ?? 0) !== $currentBranchId) {
+        http_response_code(403);
+        exit('Acceso denegado: la factura pertenece a otra sucursal.');
+    }
 
+    $invoiceData['number']           = 'O' . $orderRow['id'];
+    $invoiceData['date']             = $orderRow['created_at'];
+    $invoiceData['cashier']          = $orderRow['cashier_name'] ?: $invoiceData['cashier'];
+    $invoiceData['customer_name']    = $orderRow['customer_name'];
+    $invoiceData['customer_doc_type']= $orderRow['customer_doc_type'];
+    $invoiceData['customer_doc_num'] = $orderRow['customer_doc_num'];
+    $invoiceData['customer_phone']   = $orderRow['customer_phone'];
+    $invoiceData['customer_email']   = $orderRow['customer_email'];
+    $invoiceData['customer_address'] = $orderRow['customer_address'];
+    $branchIdForQr                   = $orderRow['branch_id'] ?? null;
+
+    $items = [];
+    try {
+        $stmtItems = $pdo->prepare("
+            SELECT 
+                oi.id,
+                oi.order_id,
+                oi.product_id,
+                oi.quantity AS qty,
+                oi.price AS unit_price,
+                oi.subtotal AS line_total,
+                COALESCE(oi.product_name, p.name, CONCAT('Producto ', oi.product_id)) AS product_name
+            FROM order_items oi
+            LEFT JOIN products p ON oi.product_id = p.id
+            WHERE oi.order_id = ?
+        ");
+        $stmtItems->execute([$orderId]);
+        $items = $stmtItems->fetchAll(PDO::FETCH_ASSOC);
+    } catch (Exception $e) {
         $items = [];
-        try {
-            $stmtItems = $pdo->prepare("
-                SELECT 
-                    oi.id,
-                    oi.order_id,
-                    oi.product_id,
-                    oi.quantity AS qty,
-                    oi.price AS unit_price,
-                    oi.subtotal AS line_total,
-                    COALESCE(oi.product_name, p.name, CONCAT('Producto ', oi.product_id)) AS product_name
-                FROM order_items oi
-                LEFT JOIN products p ON oi.product_id = p.id
-                WHERE oi.order_id = ?
-            ");
-            $stmtItems->execute([$orderId]);
-            $items = $stmtItems->fetchAll(PDO::FETCH_ASSOC);
-        } catch (Exception $e) {
-            $items = [];
-        }
+    }
 
-        if (empty($items)) {
-            $items[] = [
-                'product_name' => "Venta #{$orderRow['id']}",
-                'qty' => 1,
-                'unit_price' => floatval($orderRow['total']),
-                'line_total' => floatval($orderRow['total']),
-                'product_id' => 0
-            ];
-        }
+    if (empty($items)) {
+        $items[] = [
+            'product_name' => "Venta #{$orderRow['id']}",
+            'qty' => 1,
+            'unit_price' => floatval($orderRow['total']),
+            'line_total' => floatval($orderRow['total']),
+            'product_id' => 0
+        ];
+    }
 
-        foreach ($items as $it) {
-            $cart[] = [
-                'qty'        => intval($it['qty'] ?? 1),
-                'code'       => isset($it['product_id']) ? (string)$it['product_id'] : '',
-                'name'       => $it['product_name'] ?? 'Producto',
-                'unit_price' => floatval($it['unit_price'] ?? ($it['line_total'] ?? 0))
-            ];
-        }
+    foreach ($items as $it) {
+        $cart[] = [
+            'qty'        => intval($it['qty'] ?? 1),
+            'code'       => isset($it['product_id']) ? (string)$it['product_id'] : '',
+            'name'       => $it['product_name'] ?? 'Producto',
+            'unit_price' => floatval($it['unit_price'] ?? ($it['line_total'] ?? 0))
+        ];
     }
 }
 
@@ -644,8 +692,8 @@ if ($orderId > 0) {
 $taxRate = 0.0;
 if ($branchIdForQr) {
     try {
-        $stmtBranch = $pdo->prepare("SELECT * FROM branches WHERE id = ?");
-        $stmtBranch->execute([$branchIdForQr]);
+        $stmtBranch = $pdo->prepare("SELECT * FROM branches WHERE id = ? LIMIT 1");
+        $stmtBranch->execute([(int)$branchIdForQr]);
         $branch = $stmtBranch->fetch(PDO::FETCH_ASSOC);
         if ($branch) {
             $company = [
@@ -666,17 +714,17 @@ $itemsHtml = '';
 $subtotal  = 0;
 foreach ($cart as $it) {
     $qty       = intval($it['qty']);
-    $name      = htmlspecialchars($it['name'] ?? '');
+    $rawName   = (string)($it['name'] ?? '');
     $unit      = floatval($it['unit_price']);
     $lineTotal = $qty * $unit;
     $subtotal  += $lineTotal;
-    $nameShort = (mb_strlen($name) > 28) ? mb_substr($name, 0, 25) . '...' : $name;
+    $nameShort = htmlspecialchars((mb_strlen($rawName) > 28) ? mb_substr($rawName, 0, 25) . '...' : $rawName);
     $itemsHtml .= "<tr><td>{$qty}x</td><td>{$nameShort}</td><td style='text-align:right;'>$" . number_format($lineTotal, 0, ",", ".") . "</td></tr>";
 }
 $tax   = round($subtotal * $taxRate);
 $total = $subtotal + $tax;
 
-// --- Detección y Carga de Todos los Métodos de Pago ---
+// --- Detección y Carga de Todos los Métodos de Pago (incluyendo abonos múltiples y vueltos por pico) ---
 $paymentsList = [];
 $totalPaid = 0.0;
 $changeGiven = 0.0;
@@ -684,7 +732,7 @@ $changeGiven = 0.0;
 if ($orderId > 0) {
     try {
         $stmtPay = $pdo->prepare("
-            SELECT method, amount, cash_received, change_given 
+            SELECT method, amount, cash_received, change_given, reference 
             FROM payments 
             WHERE order_id = ?
         ");
@@ -693,19 +741,22 @@ if ($orderId > 0) {
 
         foreach ($payRows as $r) {
             $methodKey = strtolower(trim($r['method'] ?? 'efectivo'));
-            $amount = floatval($r['amount'] ?? 0);
+            $amount    = floatval($r['amount'] ?? 0);
             $cReceived = floatval($r['cash_received'] ?? $amount);
-            $cChange = floatval($r['change_given'] ?? 0);
+            $cChange   = floatval($r['change_given'] ?? 0);
+            $ref       = trim($r['reference'] ?? '');
 
-            if ($methodKey === 'efectivo' && $cChange > 0) {
+            // Sumar cualquier vuelto entregado en efectivo (tanto de pago en efectivo como de pico de transferencia)
+            if ($cChange > 0) {
                 $changeGiven += $cChange;
             }
 
             $paymentsList[] = [
-                'method' => $methodKey,
-                'amount' => $amount,
+                'method'        => $methodKey,
+                'amount'        => $amount,
                 'cash_received' => $cReceived,
-                'change_given' => $cChange
+                'change_given'  => $cChange,
+                'reference'     => $ref
             ];
             $totalPaid += $amount;
         }
@@ -716,9 +767,10 @@ if ($orderId > 0) {
 $qrContent = "Factura:".($invoiceData['number'] ?? '')." | Fecha:".($invoiceData['date'] ?? '')." | NIT:".($company['nit'] ?? '');
 if ($branchIdForQr) $qrContent .= " | Sucursal:{$branchIdForQr}";
 $qrUrl = "https://chart.googleapis.com/chart?chs=150x150&cht=qr&chl=" . rawurlencode($qrContent) . "&choe=UTF-8";
+$logoSafe = safeMediaUrl($company['logo'] ?? '');
 
 // --- HTML inicio (fijo a 80mm) ---
-$html = "<!doctype html><html><head><meta charset='utf-8'><title>Factura</title>";
+$html = "<!doctype html><html lang='es'><head><meta charset='utf-8'><title>Factura</title>";
 $html .= "<style>
 body{font-family:monospace;margin:0;padding:6px;color:#000;font-weight:700;}
 .print-area{max-width:320px;margin:0 auto;font-weight:700;color:#000;}
@@ -738,8 +790,8 @@ $html .= "</head><body>";
 $html .= "<div class='print-area'>";
 
 // Encabezado con logo y datos
-if (!empty($company['logo'] ?? '')) {
-    $logoEsc = htmlspecialchars($company['logo'] ?? '');
+if ($logoSafe !== '') {
+    $logoEsc = htmlspecialchars($logoSafe);
     $html .= "<div class='center'><img src='{$logoEsc}' alt='Logo' class='logo'></div>";
 }
 $html .= "<div class='center' style='font-weight:bold;font-size:14px;color:#000;'>".htmlspecialchars($company['name'] ?? '')."</div>";
@@ -793,12 +845,23 @@ $html .= "<div class='total'>TOTAL: $".number_format($total,0,",",".")."</div>";
 
 $html .= "<div class='sep'></div>";
 
-// Mostrar Desglose Detallado de Pagos
+// Mostrar Desglose Detallado de Pagos (soporta múltiples transferencias + efectivo + vueltos por pico)
 if (!empty($paymentsList)) {
     foreach ($paymentsList as $p) {
         $mKey = $p['method'];
         if ($mKey === 'efectivo') {
             $html .= "<div class='small'>Efectivo recibido: $".number_format($p['cash_received'],0,",",".")."</div>";
+        } else if ($mKey === 'pago virtual' || $mKey === 'virtual') {
+            // Extraer nombre limpio del remitente desde "BT#12 - Yamel (14:30)" o "BT#12 [Tardía] - Yamel (14:30)"
+            $senderLabel = '';
+            if (preg_match('/^BT#\d+(?:\s*\[[^\]]+\])?\s*-\s*([^(|]+)/iu', $p['reference'], $m)) {
+                $cleanName = trim($m[1]);
+                if ($cleanName !== '') {
+                    $senderLabel = ' (' . htmlspecialchars(mb_substr($cleanName, 0, 18)) . ')';
+                }
+            }
+            $transferredAmt = ($p['cash_received'] > 0) ? $p['cash_received'] : $p['amount'];
+            $html .= "<div class='small'>Transf.{$senderLabel}: $".number_format($transferredAmt,0,",",".")."</div>";
         } else if ($mKey === 'nequi') {
             $html .= "<div class='small'>Pago Nequi: $".number_format($p['amount'],0,",",".")."</div>";
         } else if ($mKey === 'daviplata') {
@@ -812,7 +875,7 @@ if (!empty($paymentsList)) {
 }
 
 if ($changeGiven > 0) {
-    $html .= "<div class='small'>Vuelto: $".number_format($changeGiven,0,",",".")."</div>";
+    $html .= "<div class='small'>Vuelto (Efectivo): $".number_format($changeGiven,0,",",".")."</div>";
 }
 
 // SI LA FACTURA ESTÁ ANULADA: DETALLES DE AUDITORÍA Y MOTIVO CONTABLE

@@ -1,14 +1,14 @@
 <?php
 /**
 - Módulo de Gestión de Productos
-- Permite listar, crear, editar, eliminar y gestionar precios e imágenes por presentación.
+- Permite listar, crear, editar, enviar a lista negra (soft delete), restaurar y gestionar precios e imágenes.
  */
 
 // ==========================================
 // 0. CONFIGURACIÓN, DEPENDENCIAS Y SEGURIDAD
 // ==========================================
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
+ini_set('display_errors', 0);
+ini_set('display_startup_errors', 0);
 error_reporting(E_ALL);
 
 require_once __DIR__ . '/../includes/auth_functions.php';
@@ -16,9 +16,32 @@ require_once __DIR__ . '/../includes/db.php';
 require_once __DIR__ . '/../includes/image_upload.php';
 
 require_role([1]);
+
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+
+// Cabeceras de seguridad HTTP
+header('X-Frame-Options: SAMEORIGIN');
+header('X-Content-Type-Options: nosniff');
+header('Referrer-Policy: same-origin');
+
+// Generar y validar token CSRF
+if (empty($_SESSION['csrf_token'])) {
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+}
+$csrfToken = $_SESSION['csrf_token'];
+
+function verifyProductsCsrf(?string $token): bool {
+    return is_string($token)
+        && isset($_SESSION['csrf_token'])
+        && hash_equals($_SESSION['csrf_token'], $token);
+}
+
 $pdo = DB::getConnection();
 
 $msg = '';
+$msgType = 'success';
 $action = $_GET['action'] ?? null;
 $id = isset($_GET['id']) ? (int)$_GET['id'] : null;
 $currentBranchId = $_SESSION['branch_id'] ?? null;
@@ -38,23 +61,32 @@ $branchMinimums = [];
 $branches = $pdo->query("SELECT id, name FROM branches ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
 $categories = $pdo->query("SELECT id, name FROM categories ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
 $subcategories = $pdo->query("SELECT id, name, category_id FROM subcategories ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
-$categoriesMapJs = json_encode(array_column($categories, 'name', 'id'), JSON_UNESCAPED_UNICODE);
-$subcategoriesMapJs = json_encode(array_column($subcategories, 'name', 'id'), JSON_UNESCAPED_UNICODE);
+$categoriesMapJs = json_encode(array_column($categories, 'name', 'id'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP);
+$subcategoriesMapJs = json_encode(array_column($subcategories, 'name', 'id'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP);
 
 // ==========================================
-// 2. ACCIONES RÁPIDAS SOBRE IMÁGENES (GET)
+// 2. ACCIONES RÁPIDAS SOBRE IMÁGENES (SOLO POST + CSRF)
 // ==========================================
-$image_action = $_GET['image_action'] ?? null;
-$image_id = isset($_GET['image_id']) ? (int)$_GET['image_id'] : null;
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['image_action'])) {
+    if (!verifyProductsCsrf($_POST['csrf_token'] ?? '')) {
+        $msg = 'Token de seguridad inválido. Recargue la página e intente nuevamente.';
+        $msgType = 'error';
+    } else {
+        $image_action = $_POST['image_action'];
+        $image_id = isset($_POST['image_id']) ? (int)$_POST['image_id'] : 0;
+        $targetProductId = isset($_POST['product_id']) ? (int)$_POST['product_id'] : (int)$id;
 
-if ($image_action && $id) {
-    if ($image_action === 'set_main' && $image_id) {
-        set_main_image($image_id, $id, $pdo);
-        $msg = 'Imagen marcada como principal.';
-    }
-    if ($image_action === 'delete' && $image_id) {
-        delete_product_image($image_id, $id, $pdo);
-        $msg = 'Imagen eliminada.';
+        if ($targetProductId > 0 && $image_id > 0) {
+            if ($image_action === 'set_main') {
+                set_main_image($image_id, $targetProductId, $pdo);
+                $msg = 'Imagen marcada como principal.';
+            } elseif ($image_action === 'delete') {
+                delete_product_image($image_id, $targetProductId, $pdo);
+                $msg = 'Imagen eliminada.';
+            }
+            $id = $targetProductId;
+            $action = 'edit';
+        }
     }
 }
 
@@ -71,12 +103,12 @@ function getBaseCostForPresentation(array $product, int $quantitySold, string $u
     $costIndividual = $hasInner ? ($costPackage / $innerQty) : $costPackage;
 
     switch ($unitType) {
-        case 'individual': 
+        case 'individual':
             return $costIndividual * $quantitySold;
-        case 'inner': 
+        case 'inner':
             return $costPackage * $quantitySold;
         case 'package':
-        default: 
+        default:
             return $costPackaging * $quantitySold;
     }
 }
@@ -111,200 +143,306 @@ function calculate_price_from_margin(float $cost_initial, int $packaging_qty, fl
 }
 
 // ==========================================
-// 3.5 ACTIVAR / DESACTIVAR PRODUCTO
+// 3.5 ACTIVAR / DESACTIVAR PRODUCTO (SOLO POST + CSRF)
 // ==========================================
-if ($action === 'toggle' && $id) {
-    try {
-        $stmt = $pdo->prepare("UPDATE products SET active = IF(active = 1, 0, 1) WHERE id = ?");
-        $stmt->execute([$id]);
-        $msg = 'Estado del producto actualizado correctamente.';
+if ($action === 'toggle' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $targetId = isset($_POST['id']) ? (int)$_POST['id'] : (int)$id;
+    if (!verifyProductsCsrf($_POST['csrf_token'] ?? '')) {
+        $msg = 'Sesión de seguridad inválida (CSRF). Recargue la página.';
+        $msgType = 'error';
         $action = null;
-    } catch (Exception $e) {
-        error_log('Error cambiando estado del producto: ' . $e->getMessage());
-        $msg = 'Ocurrió un error al cambiar el estado del producto.';
+    } elseif ($targetId > 0) {
+        try {
+            $stmt = $pdo->prepare("UPDATE products SET active = IF(active = 1, 0, 1) WHERE id = ? AND deleted_at IS NULL");
+            $stmt->execute([$targetId]);
+            $msg = 'Estado del producto actualizado correctamente.';
+            $action = null;
+        } catch (Throwable $e) {
+            error_log('Error cambiando estado del producto: ' . $e->getMessage());
+            $msg = 'Ocurrió un error al cambiar el estado del producto.';
+            $msgType = 'error';
+            $action = null;
+        }
     }
 }
 
 // ==========================================
-// 3.6 ELIMINAR PRODUCTO
+// 3.6 ENVIAR A LISTA NEGRA (SOLO POST + CSRF)
 // ==========================================
-if ($action === 'delete' && $id) {
-    try {
-        $pdo->beginTransaction();
-        $stmt = $pdo->prepare("DELETE FROM product_prices WHERE product_id = ?");
-        $stmt->execute([$id]);
-        $stmt = $pdo->prepare("DELETE FROM product_branch_minimums WHERE product_id = ?");
-        $stmt->execute([$id]);
-        $stmt = $pdo->prepare("SELECT id FROM product_images WHERE product_id = ?");
-        $stmt->execute([$id]);
-        $imagesToDelete = $stmt->fetchAll(PDO::FETCH_ASSOC);
-        foreach ($imagesToDelete as $image) delete_product_image((int)$image['id'], $id, $pdo);
-        $stmt = $pdo->prepare("DELETE FROM products WHERE id = ?");
-        $stmt->execute([$id]);
-        $pdo->commit();
-        $msg = 'Producto eliminado correctamente.';
+if ($action === 'delete' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $targetId = isset($_POST['id']) ? (int)$_POST['id'] : (int)$id;
+    if (!verifyProductsCsrf($_POST['csrf_token'] ?? '')) {
+        $msg = 'Sesión de seguridad inválida (CSRF). Recargue la página.';
+        $msgType = 'error';
         $action = null;
-    } catch (Exception $e) {
-        if ($pdo->inTransaction()) $pdo->rollBack();
-        error_log('Error eliminando producto: ' . $e->getMessage());
-        $msg = 'Ocurrió un error al eliminar el producto.';
+    } elseif ($targetId > 0) {
+        try {
+            $stmt = $pdo->prepare("UPDATE products SET deleted_at = NOW(), active = 0, visible_web = 0 WHERE id = ?");
+            $stmt->execute([$targetId]);
+            $msg = 'Producto enviado a la Lista Negra (oculto del listado y del POS, conservando su historial).';
+            $action = null;
+        } catch (Throwable $e) {
+            error_log('Error enviando producto a lista negra: ' . $e->getMessage());
+            $msg = 'Ocurrió un error al mover el producto a la lista negra.';
+            $msgType = 'error';
+            $action = null;
+        }
+    }
+}
+
+// ==========================================
+// 3.7 RESTAURAR PRODUCTO DESDE LA LISTA NEGRA (SOLO POST + CSRF)
+// ==========================================
+if ($action === 'restore' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $targetId = isset($_POST['id']) ? (int)$_POST['id'] : (int)$id;
+    if (!verifyProductsCsrf($_POST['csrf_token'] ?? '')) {
+        $msg = 'Sesión de seguridad inválida (CSRF). Recargue la página.';
+        $msgType = 'error';
+        $action = null;
+    } elseif ($targetId > 0) {
+        try {
+            $stmt = $pdo->prepare("UPDATE products SET deleted_at = NULL, active = 1 WHERE id = ?");
+            $stmt->execute([$targetId]);
+            $msg = 'Producto restaurado correctamente al listado principal.';
+            $action = null;
+        } catch (Throwable $e) {
+            error_log('Error restaurando producto: ' . $e->getMessage());
+            $msg = 'Ocurrió un error al restaurar el producto.';
+            $msgType = 'error';
+            $action = null;
+        }
     }
 }
 
 // ============================================================
-// 4. CREAR PRODUCTO
+// 4. CREAR PRODUCTO (POST + CSRF)
 // ============================================================
 if ($action === 'create' && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    $name = trim($_POST['name'] ?? '');
-    $sku = trim($_POST['sku'] ?? '');
-    $price = (float)($_POST['price'] ?? 0);
-    $min_q = max(0, (int)($_POST['min_quantity'] ?? 0));
-    $cat_id = (int)($_POST['category_id'] ?? 0);
-    $sub_id = (int)($_POST['subcategory_id'] ?? 0);
-    $active = 1;
-    $cost_initial = floatval($_POST['cost_initial'] ?? 0);
-    $packaging_type = $_POST['packaging_type'] ?? 'unidad';
-    if ($packaging_type === 'otro') $packaging_type = trim($_POST['packaging_type_custom'] ?? 'otro');
-    $packaging_qty = max(1, intval($_POST['packaging_qty'] ?? 1));
-    $iva_percent = floatval($_POST['iva_percent'] ?? 0);
-    $margin_percent = floatval($_POST['margin_percent'] ?? 0);
-    $price_unit = floatval($_POST['price_unit'] ?? $price);
-    $rounding_enabled = isset($_POST['rounding_enabled']) ? (int)$_POST['rounding_enabled'] : 1;
-    $has_inner_units = isset($_POST['has_inner_units']) && $_POST['has_inner_units'] == '1' ? 1 : 0;
-    $inner_unit_qty = ($has_inner_units === 1 && !empty($_POST['inner_unit_qty'])) ? max(1, (int)$_POST['inner_unit_qty']) : null;
-    $branch_minimums_input = $_POST['branch_minimums'] ?? [];
+    if (!verifyProductsCsrf($_POST['csrf_token'] ?? '')) {
+        $msg = 'Sesión de formulario expirada o inválida (CSRF). Por favor, intente guardar nuevamente.';
+        $msgType = 'error';
+    } else {
+        $name = mb_substr(trim((string)($_POST['name'] ?? '')), 0, 180, 'UTF-8');
+        $sku = mb_substr(trim((string)($_POST['sku'] ?? '')), 0, 60, 'UTF-8');
+        $price = max(0, (float)($_POST['price'] ?? 0));
+        $min_q = max(0, (int)($_POST['min_quantity'] ?? 0));
+        $cat_id = (int)($_POST['category_id'] ?? 0);
+        $sub_id = (int)($_POST['subcategory_id'] ?? 0);
+        $active = 1;
+        $cost_initial = max(0, floatval($_POST['cost_initial'] ?? 0));
 
-    if ($name && $sku && $price_unit > 0 && $cat_id > 0 && $sub_id > 0) {
-        try {
-            $pdo->beginTransaction();
-            $stmt = $pdo->prepare("INSERT INTO products (name, sku, price, min_quantity, category_id, subcategory_id, active, cost_initial, packaging_type, packaging_qty, iva_percent, margin_percent, price_unit, rounding_enabled, has_inner_units, inner_unit_qty) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-            $stmt->execute([$name, $sku, $price_unit, $min_q, $cat_id, $sub_id, $active, $cost_initial, $packaging_type, $packaging_qty, $iva_percent, $margin_percent, $price_unit, $rounding_enabled, $has_inner_units, $inner_unit_qty]);
-            $new_id = (int)$pdo->lastInsertId();
+        $allowedPackaging = ['unidad', 'docena', 'caja', 'paca', 'kg', 'millar', 'otro'];
+        $packaging_type = (string)($_POST['packaging_type'] ?? 'unidad');
+        if (!in_array($packaging_type, $allowedPackaging, true)) $packaging_type = 'unidad';
+        if ($packaging_type === 'otro') {
+            $packaging_type = mb_substr(trim((string)($_POST['packaging_type_custom'] ?? 'otro')), 0, 50, 'UTF-8') ?: 'otro';
+        }
 
-            if (!empty($_FILES['images']['name'][0])) save_product_images($new_id, $_FILES['images'], $pdo);
+        $packaging_qty = max(1, intval($_POST['packaging_qty'] ?? 1));
+        $iva_percent = max(0, min(100, floatval($_POST['iva_percent'] ?? 0)));
+        $margin_percent = max(0, floatval($_POST['margin_percent'] ?? 0));
+        $price_unit = max(0, floatval($_POST['price_unit'] ?? $price));
+        $rounding_enabled = isset($_POST['rounding_enabled']) && $_POST['rounding_enabled'] === '0' ? 0 : 1;
+        $has_inner_units = isset($_POST['has_inner_units']) && $_POST['has_inner_units'] === '1' ? 1 : 0;
+        $inner_unit_qty = ($has_inner_units === 1 && !empty($_POST['inner_unit_qty'])) ? max(1, (int)$_POST['inner_unit_qty']) : null;
+        $branch_minimums_input = $_POST['branch_minimums'] ?? [];
 
-            if (is_array($branch_minimums_input) && count($branch_minimums_input) > 0) {
-                $stmtMin = $pdo->prepare("INSERT INTO product_branch_minimums (product_id, branch_id, min_quantity) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE min_quantity = VALUES(min_quantity)");
-                foreach ($branch_minimums_input as $branch_id => $min_val) {
-                    $b_id = (int)$branch_id;
-                    if ($b_id <= 0) continue;
-                    $stmtMin->execute([$new_id, $b_id, max(0, (int)$min_val)]);
-                }
-            }
+        if ($name !== '' && $sku !== '' && $price_unit > 0 && $cat_id > 0 && $sub_id > 0) {
+            try {
+                $pdo->beginTransaction();
+                $stmt = $pdo->prepare("INSERT INTO products (name, sku, price, min_quantity, category_id, subcategory_id, active, cost_initial, packaging_type, packaging_qty, iva_percent, margin_percent, price_unit, rounding_enabled, has_inner_units, inner_unit_qty) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                $stmt->execute([$name, $sku, $price_unit, $min_q, $cat_id, $sub_id, $active, $cost_initial, $packaging_type, $packaging_qty, $iva_percent, $margin_percent, $price_unit, $rounding_enabled, $has_inner_units, $inner_unit_qty]);
+                $new_id = (int)$pdo->lastInsertId();
 
-            $price_tiers_json = $_POST['price_tiers_json'] ?? '';
-            if ($price_tiers_json) {
-                $tiersDecoded = json_decode($price_tiers_json, true);
-                if (is_array($tiersDecoded)) {
-                    $stmtIns = $pdo->prepare("INSERT INTO product_prices (product_id, unit_label, unit_level, quantity, price, margin_percent, category_id, subcategory_id, iva_percent, image_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-                    foreach ($tiersDecoded as $t) {
-                        $t_label = $t['label'] ?? '';
-                        $t_level = $t['level'] ?? 'package';
-                        if (!in_array($t_level, ['package', 'inner', 'individual'], true)) $t_level = 'package';
-                        $t_qty = max(1, intval($t['quantity'] ?? 1));
-                        $t_margin = isset($t['margin']) ? floatval($t['margin']) : 0.0;
-                        $t_price = isset($t['price']) ? floatval($t['price']) : 0.0;
-                        if ($t_price <= 0) $t_price = calculate_price_from_margin($cost_initial, $packaging_qty, $iva_percent, $t_margin, (bool)$rounding_enabled);
-                        $t_category = !empty($t['category_id']) ? intval($t['category_id']) : null;
-                        $t_subcategory = !empty($t['subcategory_id']) ? intval($t['subcategory_id']) : null;
-                        $t_iva = isset($t['iva_percent']) ? floatval($t['iva_percent']) : 0.0;
-                        $t_image_id = !empty($t['image_id']) ? intval($t['image_id']) : null;
-                        $stmtIns->execute([$new_id, $t_label, $t_level, $t_qty, $t_price, $t_margin, $t_category, $t_subcategory, $t_iva, $t_image_id]);
+                if (!empty($_FILES['images']['name'][0])) save_product_images($new_id, $_FILES['images'], $pdo);
+
+                if (is_array($branch_minimums_input) && count($branch_minimums_input) > 0) {
+                    $stmtMin = $pdo->prepare("INSERT INTO product_branch_minimums (product_id, branch_id, min_quantity) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE min_quantity = VALUES(min_quantity)");
+                    foreach ($branch_minimums_input as $branch_id => $min_val) {
+                        $b_id = (int)$branch_id;
+                        if ($b_id <= 0) continue;
+                        $stmtMin->execute([$new_id, $b_id, max(0, (int)$min_val)]);
                     }
                 }
-            }
 
-            $pdo->commit();
-            $msg = 'Producto creado correctamente.';
-            $action = null;
-        } catch (Exception $e) {
-            if ($pdo->inTransaction()) $pdo->rollBack();
-            error_log('Error creando producto: ' . $e->getMessage());
-            $msg = 'Ocurrió un error al crear el producto. Intente nuevamente.';
+                $price_tiers_json = $_POST['price_tiers_json'] ?? '';
+                if ($price_tiers_json !== '') {
+                    $tiersDecoded = json_decode($price_tiers_json, true);
+                    if (is_array($tiersDecoded)) {
+                        $stmtIns = $pdo->prepare("INSERT INTO product_prices (product_id, unit_label, unit_level, quantity, price, margin_percent, category_id, subcategory_id, iva_percent, image_id, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)");
+                        foreach ($tiersDecoded as $t) {
+                            if (!is_array($t)) continue;
+                            $t_label = mb_substr(trim((string)($t['label'] ?? '')), 0, 60, 'UTF-8');
+                            if ($t_label === '') continue;
+                            $t_level = (string)($t['level'] ?? 'package');
+                            if (!in_array($t_level, ['package', 'inner', 'individual'], true)) $t_level = 'package';
+                            $t_qty = max(1, intval($t['quantity'] ?? 1));
+                            $t_margin = max(0, isset($t['margin']) ? floatval($t['margin']) : 0.0);
+                            $t_price = max(0, isset($t['price']) ? floatval($t['price']) : 0.0);
+                            if ($t_price <= 0) $t_price = calculate_price_from_margin($cost_initial, $packaging_qty, $iva_percent, $t_margin, (bool)$rounding_enabled);
+                            $t_category = !empty($t['category_id']) ? max(1, intval($t['category_id'])) : null;
+                            $t_subcategory = !empty($t['subcategory_id']) ? max(1, intval($t['subcategory_id'])) : null;
+                            $t_iva = max(0, min(100, isset($t['iva_percent']) ? floatval($t['iva_percent']) : 0.0));
+                            $t_image_id = !empty($t['image_id']) ? max(1, intval($t['image_id'])) : null;
+                            $stmtIns->execute([$new_id, $t_label, $t_level, $t_qty, $t_price, $t_margin, $t_category, $t_subcategory, $t_iva, $t_image_id]);
+                        }
+                    }
+                }
+
+                $pdo->commit();
+                $msg = 'Producto creado correctamente.';
+                $action = null;
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                error_log('Error creando producto: ' . $e->getMessage());
+                $msg = 'Ocurrió un error al crear el producto. Verifique que el SKU no esté duplicado.';
+                $msgType = 'error';
+            }
+        } else {
+            $msg = 'Todos los campos obligatorios deben estar completos.';
+            $msgType = 'error';
         }
-    } else {
-        $msg = 'Todos los campos obligatorios deben estar completos.';
     }
 }
 
 // ============================================================
-// 5. EDITAR PRODUCTO
+// 5. EDITAR PRODUCTO (POST + CSRF — SIN BORRAR IDs DE PRECIOS)
 // ============================================================
 if ($action === 'edit' && $_SERVER['REQUEST_METHOD'] === 'POST' && $id) {
-    $name = trim($_POST['name'] ?? '');
-    $sku = trim($_POST['sku'] ?? '');
-    $price = (float)($_POST['price'] ?? 0);
-    $min_q = max(0, (int)($_POST['min_quantity'] ?? 0));
-    $cat_id = (int)($_POST['category_id'] ?? 0);
-    $sub_id = (int)($_POST['subcategory_id'] ?? 0);
-    $cost_initial = floatval($_POST['cost_initial'] ?? 0);
-    $packaging_type = $_POST['packaging_type'] ?? 'unidad';
-    if ($packaging_type === 'otro') $packaging_type = trim($_POST['packaging_type_custom'] ?? 'otro');
-    $packaging_qty = max(1, intval($_POST['packaging_qty'] ?? 1));
-    $iva_percent = floatval($_POST['iva_percent'] ?? 0);
-    $margin_percent = floatval($_POST['margin_percent'] ?? 0);
-    $price_unit = floatval($_POST['price_unit'] ?? $price);
-    $rounding_enabled = isset($_POST['rounding_enabled']) ? (int)$_POST['rounding_enabled'] : 1;
-    $visible_web = isset($_POST['visible_web']) ? (int)$_POST['visible_web'] : 1;
-    $has_inner_units = isset($_POST['has_inner_units']) && $_POST['has_inner_units'] == '1' ? 1 : 0;
-    $inner_unit_qty = ($has_inner_units === 1 && !empty($_POST['inner_unit_qty'])) ? max(1, (int)$_POST['inner_unit_qty']) : null;
+    if (!verifyProductsCsrf($_POST['csrf_token'] ?? '')) {
+        $msg = 'Sesión de formulario expirada o inválida (CSRF). Por favor, intente actualizar nuevamente.';
+        $msgType = 'error';
+    } else {
+        $name = mb_substr(trim((string)($_POST['name'] ?? '')), 0, 180, 'UTF-8');
+        $sku = mb_substr(trim((string)($_POST['sku'] ?? '')), 0, 60, 'UTF-8');
+        $price = max(0, (float)($_POST['price'] ?? 0));
+        $min_q = max(0, (int)($_POST['min_quantity'] ?? 0));
+        $cat_id = (int)($_POST['category_id'] ?? 0);
+        $sub_id = (int)($_POST['subcategory_id'] ?? 0);
+        $cost_initial = max(0, floatval($_POST['cost_initial'] ?? 0));
 
-    if ($name && $sku && $price_unit > 0 && $cat_id > 0 && $sub_id > 0) {
-        try {
-            $pdo->beginTransaction();
-            $stmt = $pdo->prepare("UPDATE products SET name=?, sku=?, price=?, min_quantity=?, category_id=?, subcategory_id=?, cost_initial=?, packaging_type=?, packaging_qty=?, iva_percent=?, margin_percent=?, price_unit=?, rounding_enabled=?, visible_web=?, has_inner_units=?, inner_unit_qty=? WHERE id=?");
-            $stmt->execute([$name, $sku, $price_unit, $min_q, $cat_id, $sub_id, $cost_initial, $packaging_type, $packaging_qty, $iva_percent, $margin_percent, $price_unit, $rounding_enabled, $visible_web, $has_inner_units, $inner_unit_qty, $id]);
+        $allowedPackaging = ['unidad', 'docena', 'caja', 'paca', 'kg', 'millar', 'otro'];
+        $packaging_type = (string)($_POST['packaging_type'] ?? 'unidad');
+        if (!in_array($packaging_type, $allowedPackaging, true)) $packaging_type = 'unidad';
+        if ($packaging_type === 'otro') {
+            $packaging_type = mb_substr(trim((string)($_POST['packaging_type_custom'] ?? 'otro')), 0, 50, 'UTF-8') ?: 'otro';
+        }
 
-            if (!empty($_FILES['images']['name'][0])) save_product_images($id, $_FILES['images'], $pdo);
+        $packaging_qty = max(1, intval($_POST['packaging_qty'] ?? 1));
+        $iva_percent = max(0, min(100, floatval($_POST['iva_percent'] ?? 0)));
+        $margin_percent = max(0, floatval($_POST['margin_percent'] ?? 0));
+        $price_unit = max(0, floatval($_POST['price_unit'] ?? $price));
+        $rounding_enabled = isset($_POST['rounding_enabled']) && $_POST['rounding_enabled'] === '0' ? 0 : 1;
+        $visible_web = isset($_POST['visible_web']) && $_POST['visible_web'] === '0' ? 0 : 1;
+        $has_inner_units = isset($_POST['has_inner_units']) && $_POST['has_inner_units'] === '1' ? 1 : 0;
+        $inner_unit_qty = ($has_inner_units === 1 && !empty($_POST['inner_unit_qty'])) ? max(1, (int)$_POST['inner_unit_qty']) : null;
 
-            $branch_minimums_input = $_POST['branch_minimums'] ?? [];
-            if (is_array($branch_minimums_input) && count($branch_minimums_input) > 0) {
-                $stmtMin = $pdo->prepare("INSERT INTO product_branch_minimums (product_id, branch_id, min_quantity) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE min_quantity = VALUES(min_quantity)");
-                foreach ($branch_minimums_input as $branch_id => $min_val) {
-                    $b_id = (int)$branch_id;
-                    if ($b_id <= 0) continue;
-                    $stmtMin->execute([$id, $b_id, max(0, (int)$min_val)]);
-                }
-            }
+        if ($name !== '' && $sku !== '' && $price_unit > 0 && $cat_id > 0 && $sub_id > 0) {
+            try {
+                $pdo->beginTransaction();
+                $stmt = $pdo->prepare("UPDATE products SET name=?, sku=?, price=?, min_quantity=?, category_id=?, subcategory_id=?, cost_initial=?, packaging_type=?, packaging_qty=?, iva_percent=?, margin_percent=?, price_unit=?, rounding_enabled=?, visible_web=?, has_inner_units=?, inner_unit_qty=? WHERE id=?");
+                $stmt->execute([$name, $sku, $price_unit, $min_q, $cat_id, $sub_id, $cost_initial, $packaging_type, $packaging_qty, $iva_percent, $margin_percent, $price_unit, $rounding_enabled, $visible_web, $has_inner_units, $inner_unit_qty, $id]);
 
-            $price_tiers_json = $_POST['price_tiers_json'] ?? '';
-            if ($price_tiers_json !== '') {
-                $tiersDecoded = json_decode($price_tiers_json, true);
-                if (is_array($tiersDecoded)) {
-                    $stmtDel = $pdo->prepare("DELETE FROM product_prices WHERE product_id=?");
-                    $stmtDel->execute([$id]);
-                    $stmtIns = $pdo->prepare("INSERT INTO product_prices (product_id, unit_label, unit_level, quantity, price, margin_percent, category_id, subcategory_id, iva_percent, image_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-                    foreach ($tiersDecoded as $t) {
-                        $t_label = $t['label'] ?? '';
-                        $t_level = $t['level'] ?? 'package';
-                        if (!in_array($t_level, ['package', 'inner', 'individual'], true)) $t_level = 'package';
-                        $t_qty = max(1, intval($t['quantity'] ?? 1));
-                        $t_margin = isset($t['margin']) ? floatval($t['margin']) : 0.0;
-                        $t_price = isset($t['price']) ? floatval($t['price']) : 0.0;
-                        if ($t_price <= 0) $t_price = calculate_price_from_margin($cost_initial, $packaging_qty, $iva_percent, $t_margin, (bool)$rounding_enabled);
-                        $t_category = !empty($t['category_id']) ? intval($t['category_id']) : null;
-                        $t_subcategory = !empty($t['subcategory_id']) ? intval($t['subcategory_id']) : null;
-                        $t_iva = isset($t['iva_percent']) ? floatval($t['iva_percent']) : 0.0;
-                        $t_image_id = !empty($t['image_id']) ? intval($t['image_id']) : null;
-                        $stmtIns->execute([$id, $t_label, $t_level, $t_qty, $t_price, $t_margin, $t_category, $t_subcategory, $t_iva, $t_image_id]);
+                if (!empty($_FILES['images']['name'][0])) save_product_images($id, $_FILES['images'], $pdo);
+
+                $branch_minimums_input = $_POST['branch_minimums'] ?? [];
+                if (is_array($branch_minimums_input) && count($branch_minimums_input) > 0) {
+                    $stmtMin = $pdo->prepare("INSERT INTO product_branch_minimums (product_id, branch_id, min_quantity) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE min_quantity = VALUES(min_quantity)");
+                    foreach ($branch_minimums_input as $branch_id => $min_val) {
+                        $b_id = (int)$branch_id;
+                        if ($b_id <= 0) continue;
+                        $stmtMin->execute([$id, $b_id, max(0, (int)$min_val)]);
                     }
                 }
-            }
 
-            $pdo->commit();
-            $msg = 'Producto actualizado correctamente.';
-        } catch (Exception $e) {
-            if ($pdo->inTransaction()) $pdo->rollBack();
-            error_log('Error actualizando producto: ' . $e->getMessage());
-            $msg = 'Ocurrió un error al actualizar el producto.';
+                $price_tiers_json = $_POST['price_tiers_json'] ?? '';
+                if ($price_tiers_json !== '') {
+                    $tiersDecoded = json_decode($price_tiers_json, true);
+                    if (is_array($tiersDecoded)) {
+                        // Obtener IDs vigentes actuales del producto para preservar sus referencias históricas
+                        $stmtExisting = $pdo->prepare("SELECT id FROM product_prices WHERE product_id = ?");
+                        $stmtExisting->execute([$id]);
+                        $existingIds = array_map('intval', $stmtExisting->fetchAll(PDO::FETCH_COLUMN));
+
+                        $keptIds = [];
+
+                        $stmtUpd = $pdo->prepare("
+                            UPDATE product_prices 
+                            SET unit_label = ?, unit_level = ?, quantity = ?, price = ?, 
+                                margin_percent = ?, category_id = ?, subcategory_id = ?, 
+                                iva_percent = ?, image_id = ?, active = 1
+                            WHERE id = ? AND product_id = ?
+                        ");
+
+                        $stmtIns = $pdo->prepare("
+                            INSERT INTO product_prices 
+                                (product_id, unit_label, unit_level, quantity, price, margin_percent, category_id, subcategory_id, iva_percent, image_id, active) 
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        ");
+
+                        foreach ($tiersDecoded as $t) {
+                            if (!is_array($t)) continue;
+                            $t_label = mb_substr(trim((string)($t['label'] ?? '')), 0, 60, 'UTF-8');
+                            if ($t_label === '') continue;
+
+                            $t_id = !empty($t['id']) ? (int)$t['id'] : 0;
+                            $t_level = (string)($t['level'] ?? 'package');
+                            if (!in_array($t_level, ['package', 'inner', 'individual'], true)) $t_level = 'package';
+                            $t_qty = max(1, intval($t['quantity'] ?? 1));
+                            $t_margin = max(0, isset($t['margin']) ? floatval($t['margin']) : 0.0);
+                            $t_price = max(0, isset($t['price']) ? floatval($t['price']) : 0.0);
+                            if ($t_price <= 0) {
+                                $t_price = calculate_price_from_margin($cost_initial, $packaging_qty, $iva_percent, $t_margin, (bool)$rounding_enabled);
+                            }
+                            $t_category = !empty($t['category_id']) ? max(1, intval($t['category_id'])) : null;
+                            $t_subcategory = !empty($t['subcategory_id']) ? max(1, intval($t['subcategory_id'])) : null;
+                            $t_iva = max(0, min(100, isset($t['iva_percent']) ? floatval($t['iva_percent']) : 0.0));
+                            $t_image_id = !empty($t['image_id']) ? max(1, intval($t['image_id'])) : null;
+
+                            if ($t_id > 0 && in_array($t_id, $existingIds, true)) {
+                                // Conserva el mismo ID en la base de datos
+                                $stmtUpd->execute([
+                                    $t_label, $t_level, $t_qty, $t_price,
+                                    $t_margin, $t_category, $t_subcategory,
+                                    $t_iva, $t_image_id, $t_id, $id
+                                ]);
+                                $keptIds[] = $t_id;
+                            } else {
+                                // Nueva presentación agregada
+                                $stmtIns->execute([
+                                    $id, $t_label, $t_level, $t_qty, $t_price,
+                                    $t_margin, $t_category, $t_subcategory, $t_iva, $t_image_id
+                                ]);
+                            }
+                        }
+
+                        // Desactivar (soft delete) las presentaciones que se quitaron en el formulario
+                        $removedIds = array_diff($existingIds, $keptIds);
+                        if (!empty($removedIds)) {
+                            $placeholders = implode(',', array_fill(0, count($removedIds), '?'));
+                            $stmtDeactivate = $pdo->prepare("UPDATE product_prices SET active = 0 WHERE product_id = ? AND id IN ($placeholders)");
+                            $stmtDeactivate->execute(array_merge([$id], array_values($removedIds)));
+                        }
+                    }
+                }
+
+                $pdo->commit();
+                $msg = 'Producto actualizado correctamente.';
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                error_log('Error actualizando producto: ' . $e->getMessage());
+                $msg = 'Ocurrió un error al actualizar el producto.';
+                $msgType = 'error';
+            }
+        } else {
+            $msg = 'Todos los campos obligatorios deben estar completos.';
+            $msgType = 'error';
         }
-    } else {
-        $msg = 'Todos los campos obligatorios deben estar completos.';
     }
 }
 
 // ============================================================
-// 6. CARGAR DATOS PARA EDICIÓN Y LISTADO
+// 6. CARGAR DATOS PARA EDICIÓN, LISTADO ACTIVO Y LISTA NEGRA
 // ============================================================
 if ($action === 'edit' && $id) {
     $stmt = $pdo->prepare("SELECT * FROM products WHERE id=?");
@@ -316,7 +454,7 @@ if ($action === 'edit' && $id) {
         $stmtImg->execute([$id]);
         $edit_images = $stmtImg->fetchAll(PDO::FETCH_ASSOC);
 
-        $stmtTiers = $pdo->prepare("SELECT * FROM product_prices WHERE product_id=?");
+        $stmtTiers = $pdo->prepare("SELECT * FROM product_prices WHERE product_id=? AND active=1");
         $stmtTiers->execute([$id]);
         $edit_price_tiers = $stmtTiers->fetchAll(PDO::FETCH_ASSOC);
 
@@ -327,7 +465,27 @@ if ($action === 'edit' && $id) {
     }
 }
 
-$products = $pdo->query("SELECT p.*, c.name AS category_name, s.name AS subcategory_name, (SELECT filename FROM product_images WHERE product_id=p.id AND is_main=1 LIMIT 1) AS main_image FROM products p LEFT JOIN categories c ON p.category_id=c.id LEFT JOIN subcategories s ON p.subcategory_id=s.id ORDER BY p.id DESC")->fetchAll(PDO::FETCH_ASSOC);
+// Productos visibles en el catálogo principal (no eliminados)
+$products = $pdo->query("
+    SELECT p.*, c.name AS category_name, s.name AS subcategory_name,
+           (SELECT filename FROM product_images WHERE product_id=p.id AND is_main=1 LIMIT 1) AS main_image
+    FROM products p
+    LEFT JOIN categories c ON p.category_id=c.id
+    LEFT JOIN subcategories s ON p.subcategory_id=s.id
+    WHERE p.deleted_at IS NULL
+    ORDER BY p.id DESC
+")->fetchAll(PDO::FETCH_ASSOC);
+
+// Productos enviados a la Lista Negra (eliminados visualmente)
+$blacklistedProducts = $pdo->query("
+    SELECT p.*, c.name AS category_name, s.name AS subcategory_name,
+           (SELECT filename FROM product_images WHERE product_id=p.id AND is_main=1 LIMIT 1) AS main_image
+    FROM products p
+    LEFT JOIN categories c ON p.category_id=c.id
+    LEFT JOIN subcategories s ON p.subcategory_id=s.id
+    WHERE p.deleted_at IS NOT NULL
+    ORDER BY p.deleted_at DESC, p.id DESC
+")->fetchAll(PDO::FETCH_ASSOC);
 ?>
 <!doctype html>
 <html lang="es">
@@ -335,34 +493,86 @@ $products = $pdo->query("SELECT p.*, c.name AS category_name, s.name AS subcateg
 <meta charset="utf-8">
 <title>Admin - Productos</title>
 <style>
-body{font-family:Arial,Helvetica,sans-serif;background:#f7f7f7;color:#222;margin:0;padding:0}header{background:#0b5;padding:18px 24px;color:#fff}header h2{margin:0;font-size:20px}.branch{margin-top:6px;font-size:13px;opacity:.95}.container{max-width:1100px;margin:18px auto;background:#fff;padding:18px;border-radius:8px;box-shadow:0 6px 18px rgba(0,0,0,.06)}.msg{background:#e6ffed;border:1px solid #b7f0c6;padding:10px;margin-bottom:12px;border-radius:6px;color:#0a6}.btn{display:inline-block;padding:8px 12px;border-radius:6px;border:0;cursor:pointer;background:#eee;color:#222;text-decoration:none}.btn.primary{background:#0078d4;color:#fff}.btn.secondary{background:#6c757d;color:#fff}.btn.warning{background:#f39c12;color:#fff}.btn-create{background:#0b5;color:#fff;padding:10px 14px;border-radius:6px;text-decoration:none}.small{font-size:13px;color:#444}input[type="text"],input[type="number"],select{padding:8px;border:1px solid #ddd;border-radius:6px;margin:6px 0;width:100%;box-sizing:border-box}input[readonly]{background:#f3f3f3}label{display:block;margin-top:8px;font-weight:600;font-size:14px}table{width:100%;border-collapse:collapse;margin-top:12px}table th,table td{padding:8px 10px;border:1px solid #eee;text-align:left;font-size:14px}table thead th{background:#fafafa;font-weight:700}.thumb{width:64px;height:64px;object-fit:cover;border-radius:6px}.gallery{display:flex;gap:12px;flex-wrap:wrap;margin-top:12px}.gallery-item{position:relative}.tag-main{position:absolute;left:6px;top:6px;background:#0078d4;color:#fff;padding:4px 6px;border-radius:4px;font-size:12px}.btn-small-main,.btn-small-del{display:inline-block;margin-top:6px;padding:6px 8px;background:#eee;border-radius:6px;text-decoration:none;color:#222;font-size:13px}#price-tiers-editor{margin-top:8px}#price-tiers td,#price-tiers th{white-space:nowrap}.btn-remove-tier{background:#ff6b6b;color:#fff;border:0;padding:6px 8px;border-radius:6px;cursor:pointer}.btn-edit-tier{background:#f39c12;color:#fff;border:0;padding:6px 8px;border-radius:6px;cursor:pointer}@media(max-width:900px){.container{padding:12px}.thumb{width:48px;height:48px}}
+body{font-family:Arial,Helvetica,sans-serif;background:#f7f7f7;color:#222;margin:0;padding:0}
+header{background:#0b5;padding:18px 24px;color:#fff}
+header h2{margin:0;font-size:20px}
+header a{color:#fff;font-weight:bold}
+.branch{margin-top:6px;font-size:13px;opacity:.95}
+.container{max-width:1150px;margin:18px auto;background:#fff;padding:18px;border-radius:8px;box-shadow:0 6px 18px rgba(0,0,0,.06)}
+.msg{background:#e6ffed;border:1px solid #b7f0c6;padding:10px;margin-bottom:12px;border-radius:6px;color:#0a6;font-weight:600}
+.msg.error{background:#ffe6e6;border-color:#f5b7b7;color:#a00}
+.btn{display:inline-block;padding:8px 12px;border-radius:6px;border:0;cursor:pointer;background:#eee;color:#222;text-decoration:none;font-size:13px;font-weight:600}
+.btn.primary{background:#0078d4;color:#fff}
+.btn.secondary{background:#6c757d;color:#fff}
+.btn.warning{background:#f39c12;color:#fff}
+.btn-delete{background:#dc2626;color:#fff}
+.btn-delete:hover{background:#b91c1c}
+.btn-restore{background:#059669;color:#fff}
+.btn-restore:hover{background:#047857}
+.btn-create{background:#0b5;color:#fff;padding:10px 14px;border-radius:6px;text-decoration:none}
+.inline-action-form{display:inline-block;margin:0}
+.small{font-size:13px;color:#444}
+input[type="text"],input[type="number"],select{padding:8px;border:1px solid #ddd;border-radius:6px;margin:6px 0;width:100%;box-sizing:border-box}
+input[readonly]{background:#f3f3f3}
+label{display:block;margin-top:8px;font-weight:600;font-size:14px}
+table{width:100%;border-collapse:collapse;margin-top:12px}
+table th,table td{padding:8px 10px;border:1px solid #eee;text-align:left;font-size:14px}
+table thead th{background:#fafafa;font-weight:700}
+.thumb{width:64px;height:64px;object-fit:cover;border-radius:6px}
+.gallery{display:flex;gap:12px;flex-wrap:wrap;margin-top:12px}
+.gallery-item{position:relative}
+.tag-main{position:absolute;left:6px;top:6px;background:#0078d4;color:#fff;padding:4px 6px;border-radius:4px;font-size:12px}
+.btn-small-main,.btn-small-del{display:inline-block;margin-top:6px;padding:6px 8px;background:#eee;border-radius:6px;text-decoration:none;color:#222;font-size:13px;border:0;cursor:pointer}
+.btn-small-del{background:#fee2e2;color:#991b1b}
+#price-tiers-editor{margin-top:8px}
+#price-tiers td,#price-tiers th{white-space:nowrap}
+.btn-remove-tier{background:#ff6b6b;color:#fff;border:0;padding:6px 8px;border-radius:6px;cursor:pointer}
+.btn-edit-tier{background:#f39c12;color:#fff;border:0;padding:6px 8px;border-radius:6px;cursor:pointer}
+
+/* Alertas visuales de margen fuera de rango (< 5% o > 70%) */
+.margin-alert-banner{display:none;margin-top:8px;padding:10px 12px;background:#fef2f2;border:1px solid #f87171;border-left:4px solid #dc2626;color:#991b1b;border-radius:6px;font-size:13px;font-weight:600}
+.margin-input-danger{border:2px solid #dc2626 !important;background-color:#fef2f2 !important;color:#991b1b !important}
+.tier-row-warning{background-color:#fef2f2 !important}
+.tier-margin-badge-danger{display:inline-block;background:#dc2626;color:#fff;padding:2px 6px;border-radius:4px;font-size:12px;font-weight:700}
+
+/* Recuadro Lista Negra */
+.blacklist-box{margin-top:34px;background:#fef2f2;border:2px solid #fecaca;border-radius:8px;padding:16px}
+.blacklist-box h3{margin-top:0;color:#991b1b;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.blacklist-badge{background:#dc2626;color:#fff;font-size:12px;padding:3px 10px;border-radius:12px}
+.blacklist-table{background:#fff}
+.blacklist-table thead th{background:#fee2e2;color:#7f1d1d;border-color:#fecaca}
+.blacklist-table td{border-color:#fee2e2;color:#57534e}
+.blacklist-table .thumb{filter:grayscale(85%);opacity:.75}
+
+@media(max-width:900px){.container{padding:12px}.thumb{width:48px;height:48px}}
 </style>
 </head>
 <body>
 <header>
 <h2>Gestión de Productos</h2>
-<div class="branch">Sucursal actual: <strong><?= htmlspecialchars($currentBranchName) ?></strong></div>
-<p class="small" style="margin-top:12px;">Enlaces rápidos: <a href="/mi_tienda/admin/dashboard.php">Salir al Dashboard</a> | <a href="/mi_tienda/admin/branch_visibility.php">Visibilidad por Sucursal</a></p>
+<div class="branch">Sucursal actual: <strong><?= htmlspecialchars($currentBranchName, ENT_QUOTES, 'UTF-8') ?></strong></div>
+<p class="small" style="margin-top:12px;color:#fff;">Enlaces rápidos: <a href="/mi_tienda/admin/dashboard.php">Salir al Dashboard</a> | <a href="/mi_tienda/admin/branch_visibility.php">Visibilidad por Sucursal</a></p>
 </header>
 <div class="container">
-<?php if ($msg): ?><div class="msg"><?= htmlspecialchars($msg) ?></div><?php endif; ?>
+<?php if ($msg): ?><div class="msg <?= $msgType === 'error' ? 'error' : '' ?>"><?= htmlspecialchars($msg, ENT_QUOTES, 'UTF-8') ?></div><?php endif; ?>
 <a href="/mi_tienda/admin/productos.php?action=new" class="btn btn-create">+ Crear Producto</a>
 
 <?php if ($action === 'new'): ?>
 <?php
-$stmt = $pdo->query("SELECT MAX(sku) AS last_sku FROM products");
+$stmt = $pdo->query("SELECT MAX(CAST(sku AS UNSIGNED)) AS last_sku FROM products");
 $row = $stmt->fetch(PDO::FETCH_ASSOC);
-$lastSku = $row['last_sku'] ?? 0;
+$lastSku = (int)($row['last_sku'] ?? 0);
 $nextSku = $lastSku > 0 ? $lastSku + 1 : 100;
 ?>
 <h3>Nuevo Producto</h3>
 <form method="POST" action="/mi_tienda/admin/productos.php?action=create" enctype="multipart/form-data">
-<input type="text" name="name" placeholder="Nombre del producto" required>
-<input type="text" name="sku" id="sku" value="<?= $nextSku ?>" readonly required>
+<input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+<input type="text" name="name" placeholder="Nombre del producto" maxlength="180" required>
+<input type="text" name="sku" id="sku" value="<?= (int)$nextSku ?>" maxlength="60" readonly required>
 <input type="number" step="0.01" name="price" id="price_field" placeholder="Precio" readonly required>
 
 <label>Categoría:</label>
-<select name="category_id" id="category_select" required><option value="">Seleccione una categoría</option><?php foreach ($categories as $c): ?><option value="<?= (int)$c['id'] ?>"><?= htmlspecialchars($c['name']) ?></option><?php endforeach; ?></select>
+<select name="category_id" id="category_select" required><option value="">Seleccione una categoría</option><?php foreach ($categories as $c): ?><option value="<?= (int)$c['id'] ?>"><?= htmlspecialchars($c['name'], ENT_QUOTES, 'UTF-8') ?></option><?php endforeach; ?></select>
 <label>Subcategoría:</label>
 <select name="subcategory_id" id="subcategory_select" required><option value="">Seleccione una subcategoría</option></select>
 
@@ -370,7 +580,7 @@ $nextSku = $lastSku > 0 ? $lastSku + 1 : 100;
 <input type="number" step="0.01" id="cost_initial" name="cost_initial" value="0">
 <label>Tipo de Embalaje</label>
 <select id="packaging_type" name="packaging_type"><option value="unidad">Unidad</option><option value="docena">Docena</option><option value="caja">Caja</option><option value="paca">Paca</option><option value="kg">Kilogramo</option><option value="millar">Millar</option><option value="otro">Otro</option></select>
-<input type="text" id="packaging_type_custom" name="packaging_type_custom" placeholder="Si eliges Otro">
+<input type="text" id="packaging_type_custom" name="packaging_type_custom" maxlength="50" placeholder="Si eliges Otro">
 <label>Cantidad de paquetes/contenedores en embalaje</label>
 <input type="number" name="packaging_qty" id="packaging_qty" value="1" min="1" required>
 <div id="inner_units_wrapper" style="margin-top:10px;display:none;"><label>Unidades por paquete / contenedor</label><input type="number" name="inner_unit_qty" id="inner_unit_qty" min="1" placeholder="Ej: 50"></div>
@@ -378,6 +588,7 @@ $nextSku = $lastSku > 0 ? $lastSku + 1 : 100;
 
 <label>IVA %</label><input type="number" step="0.01" id="iva_percent" name="iva_percent" value="0">
 <label>Porcentaje % (margen)</label><input type="number" step="0.01" id="margin_percent" name="margin_percent" value="0">
+<div id="main_margin_alert" class="margin-alert-banner"></div>
 <div style="margin:10px 0;padding:8px;border:1px solid #eee;border-radius:6px;"><div>Costo unidad: <strong id="cost_unit">0.00</strong></div><div>IVA por unidad: <strong id="iva_amount">0.00</strong></div><div>Total costo + IVA: <strong id="total_cost_iva">0.00</strong></div><div>Valor %: <strong id="value_percent">0.00</strong></div><div>Ajuste: <strong id="adjustment">0.00</strong></div><div>Precio unidad calculado: <strong id="price_unit_calc">0.00</strong></div></div>
 <input type="hidden" id="price_unit_hidden" name="price_unit" value="0"><input type="hidden" id="adjustment_hidden" name="adjustment" value="0">
 <div style="margin:10px 0;"><input type="hidden" id="rounding_enabled" name="rounding_enabled" value="1"><button type="button" id="toggleRoundingBtn" class="btn primary">Desactivar ajuste automático</button></div>
@@ -388,25 +599,31 @@ $nextSku = $lastSku > 0 ? $lastSku + 1 : 100;
 <?php endif; ?>
 
 <?php if ($action === 'edit' && $edit_product): ?>
-<h3>Editar Producto: <?= htmlspecialchars($edit_product['name']) ?></h3>
+<h3>Editar Producto: <?= htmlspecialchars($edit_product['name'], ENT_QUOTES, 'UTF-8') ?></h3>
 <form method="POST" action="/mi_tienda/admin/productos.php?action=edit&id=<?= (int)$edit_product['id'] ?>" enctype="multipart/form-data">
-<input type="text" name="name" value="<?= htmlspecialchars($edit_product['name']) ?>" required><input type="text" name="sku" value="<?= htmlspecialchars($edit_product['sku']) ?>" required><input type="number" step="0.01" name="price" id="price_field" value="<?= htmlspecialchars($edit_product['price']) ?>" readonly required><input type="number" name="min_quantity" value="<?= htmlspecialchars($edit_product['min_quantity']) ?>">
+<input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+<input type="text" name="name" value="<?= htmlspecialchars($edit_product['name'], ENT_QUOTES, 'UTF-8') ?>" maxlength="180" required>
+<input type="text" name="sku" value="<?= htmlspecialchars($edit_product['sku'], ENT_QUOTES, 'UTF-8') ?>" maxlength="60" required>
+<input type="number" step="0.01" name="price" id="price_field" value="<?= htmlspecialchars($edit_product['price'], ENT_QUOTES, 'UTF-8') ?>" readonly required>
+<input type="number" name="min_quantity" value="<?= (int)$edit_product['min_quantity'] ?>">
 
 <h4>Cantidad mínima por sucursal</h4>
-<?php if (!empty($branches)): ?><div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;"><?php foreach ($branches as $b): $bId=(int)$b['id']; $val=isset($branchMinimums[$bId])?(int)$branchMinimums[$bId]:(int)($edit_product['min_quantity']??0); ?><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><label style="min-width:180px;margin:0;font-weight:600;"><?= htmlspecialchars($b['name']) ?></label><input type="number" name="branch_minimums[<?= $bId ?>]" value="<?= htmlspecialchars($val) ?>" min="0" style="width:140px;"><span class="small">(0 usa el mínimo global)</span></div><?php endforeach; ?></div><?php else: ?><p class="small">No se encontraron sucursales.</p><?php endif; ?>
+<?php if (!empty($branches)): ?><div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;"><?php foreach ($branches as $b): $bId=(int)$b['id']; $val=isset($branchMinimums[$bId])?(int)$branchMinimums[$bId]:(int)($edit_product['min_quantity']??0); ?><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><label style="min-width:180px;margin:0;font-weight:600;"><?= htmlspecialchars($b['name'], ENT_QUOTES, 'UTF-8') ?></label><input type="number" name="branch_minimums[<?= $bId ?>]" value="<?= (int)$val ?>" min="0" style="width:140px;"><span class="small">(0 usa el mínimo global)</span></div><?php endforeach; ?></div><?php else: ?><p class="small">No se encontraron sucursales.</p><?php endif; ?>
 
 <label>Visibilidad en el sitio web:</label><select name="visible_web" id="visible_web"><option value="1" <?= (int)($edit_product['visible_web'] ?? 1)===1?'selected':'' ?>>Visible (Mostrar en tienda)</option><option value="0" <?= (int)($edit_product['visible_web'] ?? 1)===0?'selected':'' ?>>Oculto (No mostrar en tienda)</option></select>
-<label>Categoría:</label><select name="category_id" id="category_select_edit" required><option value="">Seleccione una categoría</option><?php foreach ($categories as $c): ?><option value="<?= (int)$c['id'] ?>" <?= $edit_product['category_id']==$c['id']?'selected':'' ?>><?= htmlspecialchars($c['name']) ?></option><?php endforeach; ?></select>
+<label>Categoría:</label><select name="category_id" id="category_select_edit" required><option value="">Seleccione una categoría</option><?php foreach ($categories as $c): ?><option value="<?= (int)$c['id'] ?>" <?= $edit_product['category_id']==$c['id']?'selected':'' ?>><?= htmlspecialchars($c['name'], ENT_QUOTES, 'UTF-8') ?></option><?php endforeach; ?></select>
 <label>Subcategoría:</label><select name="subcategory_id" id="subcategory_select_edit" required><option value="">Cargando subcategorías...</option></select>
-<label>Costo inicial</label><input type="number" step="0.01" id="cost_initial" name="cost_initial" value="<?= htmlspecialchars($edit_product['cost_initial'] ?? 0) ?>">
-<label>Embalaje</label><select id="packaging_type" name="packaging_type"><?php foreach (['unidad'=>'Unidad','docena'=>'Docena','caja'=>'Caja','paca'=>'Paca','kg'=>'Kilogramo','millar'=>'Millar','otro'=>'Otro'] as $v=>$txt): ?><option value="<?= $v ?>" <?= ($edit_product['packaging_type']??'unidad')===$v?'selected':'' ?>><?= $txt ?></option><?php endforeach; ?></select><input type="text" id="packaging_type_custom" name="packaging_type_custom" placeholder="Si eliges Otro" value="<?= htmlspecialchars($edit_product['packaging_type'] ?? '') ?>">
-<label>Cantidad embalaje</label><input type="number" id="packaging_qty" name="packaging_qty" min="1" value="<?= htmlspecialchars($edit_product['packaging_qty'] ?? 1) ?>">
+<label>Costo inicial</label><input type="number" step="0.01" id="cost_initial" name="cost_initial" value="<?= htmlspecialchars($edit_product['cost_initial'] ?? 0, ENT_QUOTES, 'UTF-8') ?>">
+<label>Embalaje</label><select id="packaging_type" name="packaging_type"><?php foreach (['unidad'=>'Unidad','docena'=>'Docena','caja'=>'Caja','paca'=>'Paca','kg'=>'Kilogramo','millar'=>'Millar','otro'=>'Otro'] as $v=>$txt): ?><option value="<?= $v ?>" <?= ($edit_product['packaging_type']??'unidad')===$v?'selected':'' ?>><?= $txt ?></option><?php endforeach; ?></select><input type="text" id="packaging_type_custom" name="packaging_type_custom" maxlength="50" placeholder="Si eliges Otro" value="<?= htmlspecialchars($edit_product['packaging_type'] ?? '', ENT_QUOTES, 'UTF-8') ?>">
+<label>Cantidad embalaje</label><input type="number" id="packaging_qty" name="packaging_qty" min="1" value="<?= (int)($edit_product['packaging_qty'] ?? 1) ?>">
 <label>¿Cada paquete/contenedor contiene unidades internas?</label><select name="has_inner_units" id="has_inner_units" onchange="toggleInnerUnitsEdit()"><option value="0" <?= empty($edit_product['has_inner_units'])?'selected':'' ?>>No</option><option value="1" <?= !empty($edit_product['has_inner_units'])?'selected':'' ?>>Sí</option></select>
-<div id="inner_units_wrapper_edit" style="margin-top:10px;display:<?= !empty($edit_product['has_inner_units'])?'block':'none' ?>;"><label>Unidades por paquete / contenedor</label><input type="number" name="inner_unit_qty" id="inner_unit_qty" min="1" value="<?= htmlspecialchars($edit_product['inner_unit_qty'] ?? '') ?>" placeholder="Ej: 50"><div class="small">Ejemplo: si cada paquete contiene 50 vasos, escribe 50.</div></div>
+<div id="inner_units_wrapper_edit" style="margin-top:10px;display:<?= !empty($edit_product['has_inner_units'])?'block':'none' ?>;"><label>Unidades por paquete / contenedor</label><input type="number" name="inner_unit_qty" id="inner_unit_qty" min="1" value="<?= htmlspecialchars($edit_product['inner_unit_qty'] ?? '', ENT_QUOTES, 'UTF-8') ?>" placeholder="Ej: 50"><div class="small">Ejemplo: si cada paquete contiene 50 vasos, escribe 50.</div></div>
 <div id="conversion_summary_edit" style="margin-top:15px;padding:10px;border:1px solid #bce8f1;background:#d9edf7;border-radius:4px;display:none;"><strong>Resumen de conversión:</strong><ul style="margin-bottom:0;padding-left:20px;"><li>Total unidades por embalaje completo: <span id="summary_total_units_edit">0</span></li><li>Costo por paquete/contenedor: $<span id="summary_cost_package_edit">0.00</span></li><li id="summary_cost_unit_row_edit">Costo por unidad mínima: $<span id="summary_cost_unit_edit">0.00</span></li></ul></div>
-<label>IVA %</label><input type="number" step="0.01" id="iva_percent" name="iva_percent" value="<?= htmlspecialchars($edit_product['iva_percent'] ?? 0) ?>"><label>Porcentaje % (margen)</label><input type="number" step="0.01" id="margin_percent" name="margin_percent" value="<?= htmlspecialchars($edit_product['margin_percent'] ?? 0) ?>">
-<div style="margin:10px 0;padding:8px;border:1px solid #eee;border-radius:6px;"><div>Costo unidad: <strong id="cost_unit">0.00</strong></div><div>IVA por unidad: <strong id="iva_amount">0.00</strong></div><div>Total costo + IVA: <strong id="total_cost_iva">0.00</strong></div><div>Valor %: <strong id="value_percent">0.00</strong></div><div>Ajuste: <strong id="adjustment">0.00</strong></div><div>Precio unidad calculated: <strong id="price_unit_calc">0.00</strong></div></div>
-<input type="hidden" id="price_unit_hidden" name="price_unit" value="<?= htmlspecialchars($edit_product['price_unit'] ?? $edit_product['price'] ?? 0) ?>"><input type="hidden" id="adjustment_hidden" name="adjustment" value="0">
+<label>IVA %</label><input type="number" step="0.01" id="iva_percent" name="iva_percent" value="<?= htmlspecialchars($edit_product['iva_percent'] ?? 0, ENT_QUOTES, 'UTF-8') ?>">
+<label>Porcentaje % (margen)</label><input type="number" step="0.01" id="margin_percent" name="margin_percent" value="<?= htmlspecialchars($edit_product['margin_percent'] ?? 0, ENT_QUOTES, 'UTF-8') ?>">
+<div id="main_margin_alert" class="margin-alert-banner"></div>
+<div style="margin:10px 0;padding:8px;border:1px solid #eee;border-radius:6px;"><div>Costo unidad: <strong id="cost_unit">0.00</strong></div><div>IVA por unidad: <strong id="iva_amount">0.00</strong></div><div>Total costo + IVA: <strong id="total_cost_iva">0.00</strong></div><div>Valor %: <strong id="value_percent">0.00</strong></div><div>Ajuste: <strong id="adjustment">0.00</strong></div><div>Precio unidad calculado: <strong id="price_unit_calc">0.00</strong></div></div>
+<input type="hidden" id="price_unit_hidden" name="price_unit" value="<?= htmlspecialchars($edit_product['price_unit'] ?? $edit_product['price'] ?? 0, ENT_QUOTES, 'UTF-8') ?>"><input type="hidden" id="adjustment_hidden" name="adjustment" value="0">
 <label>Agregar más imágenes (puedes seleccionar varias):</label><input type="file" name="images[]" multiple accept="image/*">
 <div style="margin:10px 0;"><input type="hidden" id="rounding_enabled" name="rounding_enabled" value="<?= isset($edit_product['rounding_enabled'])?(int)$edit_product['rounding_enabled']:1 ?>"><button type="button" id="toggleRoundingBtn" class="btn <?= !empty($edit_product['rounding_enabled'])?'primary':'secondary' ?>"><?= !empty($edit_product['rounding_enabled'])?'Desactivar ajuste automático':'Activar ajuste automático' ?></button></div>
 
@@ -414,15 +631,14 @@ $nextSku = $lastSku > 0 ? $lastSku + 1 : 100;
 <div id="price-tiers-editor">
     <div style="display:flex;gap:8px;margin-bottom:8px;align-items:center;flex-wrap:wrap;">
         <select id="tier_label"><option value="unidad">Unidad</option><option value="docena">Docena</option><option value="caja">Caja</option><option value="paca">Paca</option><option value="otro">Otro</option></select>
-        <input type="text" id="tier_label_custom" placeholder="Etiqueta personalizada (opcional)" style="min-width:160px;">
+        <input type="text" id="tier_label_custom" maxlength="60" placeholder="Etiqueta personalizada (opcional)" style="min-width:160px;">
         
-        <!-- SELECTOR DE IMAGEN CON MINIATURA DE VISTA PREVIA -->
         <div style="display:flex;align-items:center;gap:6px;">
             <select id="tier_image" style="min-width:180px;" onchange="updateTierImagePreview()">
                 <option value="">Imagen (Por defecto)</option>
                 <?php foreach (($edit_images ?? []) as $img): ?>
-                    <option value="<?= (int)$img['id'] ?>" data-filename="<?= htmlspecialchars($img['filename']) ?>">
-                        #<?= (int)$img['id'] ?> - <?= htmlspecialchars($img['filename']) ?> <?= !empty($img['is_main']) ? '(Principal)' : '' ?>
+                    <option value="<?= (int)$img['id'] ?>" data-filename="<?= htmlspecialchars($img['filename'], ENT_QUOTES, 'UTF-8') ?>">
+                        #<?= (int)$img['id'] ?> - <?= htmlspecialchars($img['filename'], ENT_QUOTES, 'UTF-8') ?> <?= !empty($img['is_main']) ? '(Principal)' : '' ?>
                     </option>
                 <?php endforeach; ?>
             </select>
@@ -435,7 +651,7 @@ $nextSku = $lastSku > 0 ? $lastSku + 1 : 100;
         <input id="tier_qty" type="number" min="1" value="1" style="width:100px;" placeholder="Cantidad">
         <input id="tier_price" type="number" step="0.01" placeholder="Precio (opcional)" style="width:120px;">
         <input id="tier_margin" type="number" step="0.01" placeholder="Margen % (opcional)" style="width:100px;">
-        <select id="tier_category" style="min-width:140px;"><option value="">Seleccione categoría</option><?php foreach ($categories as $c): ?><option value="<?= (int)$c['id'] ?>"><?= htmlspecialchars($c['name']) ?></option><?php endforeach; ?></select>
+        <select id="tier_category" style="min-width:140px;"><option value="">Seleccione categoría</option><?php foreach ($categories as $c): ?><option value="<?= (int)$c['id'] ?>"><?= htmlspecialchars($c['name'], ENT_QUOTES, 'UTF-8') ?></option><?php endforeach; ?></select>
         <select id="tier_subcategory" style="min-width:140px;"><option value="">Seleccione subcategoría</option></select>
         <input id="tier_iva" type="number" step="0.01" placeholder="IVA %" style="width:80px;">
         
@@ -460,19 +676,44 @@ $nextSku = $lastSku > 0 ? $lastSku + 1 : 100;
         </thead>
         <tbody></tbody>
     </table>
+    <div id="tiers_margin_alert" class="margin-alert-banner"></div>
     <input type="hidden" id="price_tiers_json" name="price_tiers_json" value="">
 </div>
 <button type="submit" class="btn btn-create" style="margin-top:14px;">Actualizar Producto</button>
 </form>
 
 <h3>Galería de Imágenes</h3>
-<?php if ($edit_images): ?><div class="gallery"><?php foreach ($edit_images as $img): ?><div class="gallery-item"><img class="thumb" src="/mi_tienda/uploads/products/<?= htmlspecialchars($img['filename']) ?>" alt=""><?php if ($img['is_main']): ?><div class="tag-main">Principal</div><?php endif; ?><a class="btn-small-main" href="/mi_tienda/admin/productos.php?action=edit&id=<?= (int)$edit_product['id'] ?>&image_action=set_main&image_id=<?= (int)$img['id'] ?>">Marcar principal</a> <a class="btn-small-del" href="/mi_tienda/admin/productos.php?action=edit&id=<?= (int)$edit_product['id'] ?>&image_action=delete&image_id=<?= (int)$img['id'] ?>" onclick="return confirm('¿Eliminar esta imagen?')">Eliminar</a></div><?php endforeach; ?></div><?php else: ?><p>Este producto aún no tiene imágenes.</p><?php endif; ?>
+<?php if ($edit_images): ?>
+<div class="gallery">
+    <?php foreach ($edit_images as $img): ?>
+    <div class="gallery-item">
+        <img class="thumb" src="/mi_tienda/uploads/products/<?= htmlspecialchars($img['filename'], ENT_QUOTES, 'UTF-8') ?>" alt="">
+        <?php if ($img['is_main']): ?><div class="tag-main">Principal</div><?php endif; ?>
+        <form method="POST" action="/mi_tienda/admin/productos.php?action=edit&id=<?= (int)$edit_product['id'] ?>" class="inline-action-form">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+            <input type="hidden" name="product_id" value="<?= (int)$edit_product['id'] ?>">
+            <input type="hidden" name="image_id" value="<?= (int)$img['id'] ?>">
+            <input type="hidden" name="image_action" value="set_main">
+            <button type="submit" class="btn-small-main">Marcar principal</button>
+        </form>
+        <form method="POST" action="/mi_tienda/admin/productos.php?action=edit&id=<?= (int)$edit_product['id'] ?>" class="inline-action-form" onsubmit="return confirm('¿Eliminar esta imagen?')">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+            <input type="hidden" name="product_id" value="<?= (int)$edit_product['id'] ?>">
+            <input type="hidden" name="image_id" value="<?= (int)$img['id'] ?>">
+            <input type="hidden" name="image_action" value="delete">
+            <button type="submit" class="btn-small-del">Eliminar</button>
+        </form>
+    </div>
+    <?php endforeach; ?>
+</div>
+<?php else: ?><p>Este producto aún no tiene imágenes.</p><?php endif; ?>
 <?php endif; ?>
 
 <script>
+const PRODUCTS_CSRF_TOKEN = <?= json_encode($csrfToken, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP) ?>;
 let categoriesMap = <?= $categoriesMapJs ?: '{}' ?>;
 let subcategoriesMap = <?= $subcategoriesMapJs ?: '{}' ?>;
-let editImagesMap = <?= json_encode(array_column($edit_images ?? [], 'filename', 'id'), JSON_UNESCAPED_UNICODE) ?: '{}' ?>;
+let editImagesMap = <?= json_encode(array_column($edit_images ?? [], 'filename', 'id'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP) ?: '{}' ?>;
 
 function updateTierImagePreview() {
     const select = document.getElementById('tier_image');
@@ -484,7 +725,7 @@ function updateTierImagePreview() {
     const filename = selectedOpt ? selectedOpt.getAttribute('data-filename') : null;
 
     if (select.value && filename) {
-        previewImg.src = '/mi_tienda/uploads/products/' + filename;
+        previewImg.src = '/mi_tienda/uploads/products/' + encodeURIComponent(filename);
         previewBox.style.display = 'inline-flex';
     } else {
         previewBox.style.display = 'none';
@@ -519,6 +760,7 @@ if (!empty($edit_price_tiers) && is_array($edit_price_tiers) && isset($edit_prod
         $autoFlag = floatval($margin) > 0 && abs(floatval($price) - $expected) < 1.0;
 
         return [
+            'id'             => (int)$r['id'],
             'label'          => $r['unit_label'],
             'level'          => $level,
             'quantity'       => $qty,
@@ -534,7 +776,7 @@ if (!empty($edit_price_tiers) && is_array($edit_price_tiers) && isset($edit_prod
 } else $jsTiers = [];
 ?>
 <script>
-let tiers = <?= json_encode($jsTiers, JSON_UNESCAPED_UNICODE) ?>;
+let tiers = <?= json_encode($jsTiers, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP) ?>;
 
 function loadSubcategories(categoryId,targetSelect,selectedId=null){
     if(!targetSelect)return;
@@ -567,9 +809,45 @@ function calculateConversionSummary(){
     const box=document.getElementById('conversion_summary')||document.getElementById('conversion_summary_edit');if(!box)return;if(cost<=0||pack<=0){box.style.display='none';return;}box.style.display='block';const suffix=box.id.endsWith('_edit')?'_edit':'';const costPackage=cost/pack;document.getElementById('summary_cost_package'+suffix).textContent=costPackage.toFixed(2);document.getElementById('summary_total_units'+suffix).textContent=(has==='1'&&inner>0?pack*inner:pack).toLocaleString();const row=document.getElementById('summary_cost_unit_row'+suffix),unit=document.getElementById('summary_cost_unit'+suffix);if(has==='1'&&inner>0){unit.textContent=(costPackage/inner).toFixed(2);row.style.display='list-item';}else row.style.display='none';
 }
 
+function checkMainMarginAlert(marginVal, costUnitVal) {
+    const marginEl = document.getElementById('margin_percent');
+    const alertBox = document.getElementById('main_margin_alert');
+    if (!marginEl || !alertBox) return false;
+
+    if (costUnitVal <= 0) {
+        marginEl.classList.remove('margin-input-danger');
+        alertBox.style.display = 'none';
+        alertBox.textContent = '';
+        return false;
+    }
+
+    if (marginVal < 5) {
+        marginEl.classList.add('margin-input-danger');
+        alertBox.textContent = '⚠️ Alerta de margen bajo (' + marginVal.toFixed(2) + '%): Es menor al 5%. Verifica que el costo inicial o la cantidad de embalaje no estén invertidos.';
+        alertBox.style.display = 'block';
+        return true;
+    }
+
+    if (marginVal > 70) {
+        marginEl.classList.add('margin-input-danger');
+        alertBox.textContent = '⚠️ Alerta de margen muy alto (' + marginVal.toFixed(2) + '%): Supera el 70%. Revisa si olvidaste dividir la cantidad del embalaje o unidades internas.';
+        alertBox.style.display = 'block';
+        return true;
+    }
+
+    marginEl.classList.remove('margin-input-danger');
+    alertBox.style.display = 'none';
+    alertBox.textContent = '';
+    return false;
+}
+
 function updatePriceCalc(){
     const costEl=document.getElementById('cost_initial'),packEl=document.getElementById('packaging_qty'),ivaEl=document.getElementById('iva_percent'),marginEl=document.getElementById('margin_percent'),priceField=document.getElementById('price_field'),priceHidden=document.getElementById('price_unit_hidden');if(!costEl||!packEl||!ivaEl||!marginEl||!priceHidden)return;
-    const cost=parseFloat(costEl.value||0);let pack=parseInt(packEl.value||1,10);if(!pack||pack<=0)pack=1;const iva=parseFloat(ivaEl.value||0),margin=parseFloat(marginEl.value||0),costUnit=cost/pack,ivaAmount=costUnit*(iva/100),total=costUnit+ivaAmount,valuePercent=total*(margin/100);let price=total+valuePercent,adjustment=0;const rounding=document.getElementById('rounding_enabled')?.value!=='0';if(rounding){const next=Math.ceil(price/100)*100;adjustment=next-price;price=next;}const fmt=v=>Number(v||0).toFixed(2);if(document.getElementById('cost_unit'))document.getElementById('cost_unit').textContent=fmt(costUnit);if(document.getElementById('iva_amount'))document.getElementById('iva_amount').textContent=fmt(ivaAmount);if(document.getElementById('total_cost_iva'))document.getElementById('total_cost_iva').textContent=fmt(total);if(document.getElementById('value_percent'))document.getElementById('value_percent').textContent=fmt(valuePercent);if(document.getElementById('adjustment'))document.getElementById('adjustment').textContent=fmt(adjustment);if(document.getElementById('adjustment_hidden'))document.getElementById('adjustment_hidden').value=fmt(adjustment);if(document.getElementById('price_unit_calc'))document.getElementById('price_unit_calc').textContent=fmt(price);priceHidden.value=fmt(price);if(priceField)priceField.value=fmt(price);if(typeof window.updateTiersPrices==='function')window.updateTiersPrices();
+    const cost=parseFloat(costEl.value||0);let pack=parseInt(packEl.value||1,10);if(!pack||pack<=0)pack=1;const iva=parseFloat(ivaEl.value||0),margin=parseFloat(marginEl.value||0),costUnit=cost/pack,ivaAmount=costUnit*(iva/100),total=costUnit+ivaAmount,valuePercent=total*(margin/100);let price=total+valuePercent,adjustment=0;const rounding=document.getElementById('rounding_enabled')?.value!=='0';if(rounding){const next=Math.ceil(price/100)*100;adjustment=next-price;price=next;}const fmt=v=>Number(v||0).toFixed(2);if(document.getElementById('cost_unit'))document.getElementById('cost_unit').textContent=fmt(costUnit);if(document.getElementById('iva_amount'))document.getElementById('iva_amount').textContent=fmt(ivaAmount);if(document.getElementById('total_cost_iva'))document.getElementById('total_cost_iva').textContent=fmt(total);if(document.getElementById('value_percent'))document.getElementById('value_percent').textContent=fmt(valuePercent);if(document.getElementById('adjustment'))document.getElementById('adjustment').textContent=fmt(adjustment);if(document.getElementById('adjustment_hidden'))document.getElementById('adjustment_hidden').value=fmt(adjustment);if(document.getElementById('price_unit_calc'))document.getElementById('price_unit_calc').textContent=fmt(price);priceHidden.value=fmt(price);if(priceField)priceField.value=fmt(price);
+
+    checkMainMarginAlert(margin, costUnit);
+
+    if(typeof window.updateTiersPrices==='function')window.updateTiersPrices();
 }
 
 (function(){
@@ -642,8 +920,30 @@ function updatePriceCalc(){
         return Number(p.toFixed(2));
     }
 
+    function getEffectiveTierMargin(t) {
+        const c = ctx();
+        const hasInner = document.getElementById('has_inner_units')?.value === '1';
+        const inner = Math.max(1, parseInt(document.getElementById('inner_unit_qty')?.value || 1, 10));
+        const costPackage = c.cost / Math.max(1, c.pack);
+        const costIndividual = hasInner ? (costPackage / inner) : costPackage;
+        const baseCost = (t.level === 'individual') ? costIndividual : costPackage;
+        const tierIva = (t.iva_percent !== undefined && t.iva_percent !== null && parseFloat(t.iva_percent) > 0)
+            ? parseFloat(t.iva_percent)
+            : c.iva;
+
+        const totalCostWithIva = (baseCost * Math.max(1, parseInt(t.quantity || 1, 10))) * (1 + tierIva / 100);
+        const salePrice = parseFloat(t.price || 0);
+
+        if (totalCostWithIva > 0 && salePrice > 0) {
+            return ((salePrice - totalCostWithIva) / totalCostWithIva) * 100;
+        }
+        return parseFloat(t.margin || 0);
+    }
+
     function render() {
         body.innerHTML = '';
+        let outOfRangeCount = 0;
+        const c = ctx();
 
         tiers.forEach((t, i) => {
             const level = t.level || 'inner';
@@ -652,11 +952,20 @@ function updatePriceCalc(){
             const subName = t.subcategory_id && subcategoriesMap[t.subcategory_id] ? subcategoriesMap[t.subcategory_id] : (t.subcategory_id || '-');
             const auto = t.auto ? ' <small style="color:#0078d4;font-weight:700;">(Auto)</small>' : '';
 
+            const realMargin = getEffectiveTierMargin(t);
+            const isDangerMargin = c.cost > 0 && (realMargin < 5 || realMargin > 70);
+            if (isDangerMargin) outOfRangeCount++;
+
+            const marginCellHtml = isDangerMargin
+                ? '<span class="tier-margin-badge-danger" title="Margen real fuera del rango 5% - 70%">⚠️ ' + escapeHtml(realMargin.toFixed(2)) + '%</span>'
+                : escapeHtml(Number(t.margin || 0).toFixed(2)) + '%';
+
             const imgThumb = t.image_id && editImagesMap[t.image_id]
-                ? '<img src="/mi_tienda/uploads/products/' + escapeHtml(editImagesMap[t.image_id]) + '" style="width:36px;height:36px;object-fit:cover;border-radius:4px;">'
+                ? '<img src="/mi_tienda/uploads/products/' + encodeURIComponent(editImagesMap[t.image_id]) + '" style="width:36px;height:36px;object-fit:cover;border-radius:4px;">'
                 : '<span style="color:#888;">Por defecto</span>';
 
             const tr = document.createElement('tr');
+            if (isDangerMargin) tr.className = 'tier-row-warning';
 
             tr.innerHTML =
                 '<td>' + escapeHtml(catName) + '</td>' +
@@ -665,7 +974,7 @@ function updatePriceCalc(){
                 '<td>' + escapeHtml(levelName) + '</td>' +
                 '<td>' + escapeHtml(t.quantity) + '</td>' +
                 '<td>$' + escapeHtml(Number(t.price || 0).toFixed(2)) + '</td>' +
-                '<td>' + escapeHtml(Number(t.margin || 0).toFixed(2)) + '%</td>' +
+                '<td>' + marginCellHtml + '</td>' +
                 '<td>' + escapeHtml(catName) + '</td>' +
                 '<td>' + escapeHtml(subName) + '</td>' +
                 '<td>' + escapeHtml(Number(t.iva_percent || 0).toFixed(2)) + '%</td>' +
@@ -677,7 +986,17 @@ function updatePriceCalc(){
             body.appendChild(tr);
         });
 
-        // BOTONES EDITAR PRESENTACIÓN
+        const tiersAlertBox = document.getElementById('tiers_margin_alert');
+        if (tiersAlertBox) {
+            if (outOfRangeCount > 0) {
+                tiersAlertBox.textContent = '⚠️ Atención: Hay ' + outOfRangeCount + ' presentación(es) marcada(s) en rojo con margen real menor al 5% o mayor al 70%. Revisa el nivel de costo (paquete vs. unidad mínima) y la cantidad antes de actualizar.';
+                tiersAlertBox.style.display = 'block';
+            } else {
+                tiersAlertBox.style.display = 'none';
+                tiersAlertBox.textContent = '';
+            }
+        }
+
         body.querySelectorAll('.btn-edit-tier').forEach(button => {
             button.onclick = () => {
                 const index = parseInt(button.dataset.i, 10);
@@ -723,7 +1042,6 @@ function updatePriceCalc(){
             };
         });
 
-        // BOTONES ELIMINAR PRESENTACIÓN
         body.querySelectorAll('.btn-remove-tier').forEach(button => {
             button.onclick = () => {
                 const index = parseInt(button.dataset.i, 10);
@@ -791,7 +1109,12 @@ function updatePriceCalc(){
             return alert('Ingrese un precio válido o un margen para calcularlo.');
         }
 
+        const existingId = (editingTierIndex !== null && tiers[editingTierIndex] && tiers[editingTierIndex].id)
+            ? tiers[editingTierIndex].id
+            : null;
+
         const item = {
+            id: existingId,
             label: label,
             level: level,
             quantity: qty,
@@ -806,7 +1129,7 @@ function updatePriceCalc(){
 
         const duplicate = tiers.some((t, idx) => {
             if (editingTierIndex !== null && idx === editingTierIndex) return false;
-            return JSON.stringify({ ...t, auto: false }) === JSON.stringify({ ...item, auto: false });
+            return JSON.stringify({ ...t, id: null, auto: false }) === JSON.stringify({ ...item, id: null, auto: false });
         });
 
         if (duplicate) {
@@ -858,20 +1181,197 @@ function updatePriceCalc(){
 })();
 
 document.addEventListener('DOMContentLoaded',function(){
-    ['cost_initial','packaging_qty','iva_percent','margin_percent','inner_unit_qty'].forEach(id=>{const el=document.getElementById(id);if(el){el.addEventListener('input',()=>{calculateConversionSummary();updatePriceCalc();});el.addEventListener('change',()=>{calculateConversionSummary();updatePriceCalc();});}});
-    const hasInner=document.getElementById('has_inner_units');if(hasInner)hasInner.addEventListener('change',()=>{updateTierCostOptions();calculateConversionSummary();updatePriceCalc();});
-    updateTierCostOptions();calculateConversionSummary();updatePriceCalc();
+    ['cost_initial','packaging_qty','iva_percent','margin_percent','inner_unit_qty'].forEach(id=>{
+        const el=document.getElementById(id);
+        if(el){
+            el.addEventListener('input',()=>{calculateConversionSummary();updatePriceCalc();});
+            el.addEventListener('change',()=>{calculateConversionSummary();updatePriceCalc();});
+        }
+    });
+    const hasInner=document.getElementById('has_inner_units');
+    if(hasInner)hasInner.addEventListener('change',()=>{updateTierCostOptions();calculateConversionSummary();updatePriceCalc();});
+
+    // Confirmación de seguridad antes de guardar si hay alertas de margen en rojo
+    const productForm = document.querySelector('form[action*="action=create"], form[action*="action=edit"]');
+    if (productForm) {
+        productForm.addEventListener('submit', function(e) {
+            const mainAlert = document.getElementById('main_margin_alert');
+            const tiersAlert = document.getElementById('tiers_margin_alert');
+            const hasMainWarn = mainAlert && mainAlert.style.display === 'block';
+            const hasTiersWarn = tiersAlert && tiersAlert.style.display === 'block';
+
+            if (hasMainWarn || hasTiersWarn) {
+                const ok = confirm('⚠️ Hay alertas de margen fuera del rango recomendado (menor al 5% o mayor al 70%).\n\n¿Confirmas que los costos y cantidades de embalaje son correctos y deseas guardar de todos modos?');
+                if (!ok) {
+                    e.preventDefault();
+                }
+            }
+        });
+    }
+
+    updateTierCostOptions();
+    calculateConversionSummary();
+    updatePriceCalc();
 });
 </script>
 
-<div style="margin:12px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><input id="product_search" type="search" placeholder="Buscar por nombre, SKU, categoría o subcategoría" style="flex:1;min-width:220px;padding:8px;border-radius:6px;border:1px solid #ddd;"><button id="product_search_btn" class="btn">Buscar</button><button id="product_clear_btn" class="btn">Limpiar</button><div id="product_search_info" class="small" style="margin-left:auto;opacity:.85;"></div></div>
-<h3>Lista de Productos</h3>
-<table id="products_table"><thead><tr><th>ID</th><th>Imagen</th><th>Nombre</th><th>SKU</th><th>Costo inicial</th><th>Precio</th><th>Mínimo</th><th>Categoría</th><th>Subcategoría</th><th>Activo</th><th>Acciones</th></tr></thead><tbody><?php foreach ($products as $p): ?><tr><td><?= htmlspecialchars($p['id']) ?></td><td><?php if (!empty($p['main_image'])): ?><img class="thumb" src="/mi_tienda/uploads/products/<?= htmlspecialchars($p['main_image']) ?>" alt=""><?php else: ?>-<?php endif; ?></td><td><?= htmlspecialchars($p['name']) ?></td><td><?= htmlspecialchars($p['sku']) ?></td><td>$<?= number_format((float)($p['cost_initial']??0),2) ?></td><td>$<?= number_format((float)($p['price']??0),2) ?></td><td><?= (int)($p['min_quantity']??0) ?></td><td><?= htmlspecialchars($p['category_name']??'-') ?></td><td><?= htmlspecialchars($p['subcategory_name']??'-') ?></td><td><?= !empty($p['active'])?'✅':'❌' ?></td><td><a class="btn btn-edit" href="/mi_tienda/admin/productos.php?action=edit&id=<?= (int)$p['id'] ?>">Editar</a> <a class="btn btn-toggle" href="/mi_tienda/admin/productos.php?action=toggle&id=<?= (int)$p['id'] ?>">Activar/Desactivar</a> <a class="btn btn-delete" href="/mi_tienda/admin/productos.php?action=delete&id=<?= (int)$p['id'] ?>" onclick="return confirm('¿Eliminar producto e imágenes?')">Eliminar</a></td></tr><?php endforeach; ?></tbody></table>
+<!-- BUSCADOR Y LISTA DE PRODUCTOS ACTIVOS -->
+<div style="margin:12px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    <input id="product_search" type="search" placeholder="Buscar por nombre, SKU, categoría o subcategoría" style="flex:1;min-width:220px;padding:8px;border-radius:6px;border:1px solid #ddd;">
+    <button id="product_search_btn" class="btn">Buscar</button>
+    <button id="product_clear_btn" class="btn">Limpiar</button>
+    <div id="product_search_info" class="small" style="margin-left:auto;opacity:.85;"></div>
+</div>
+
+<h3>Lista de Productos (<?= count($products) ?>)</h3>
+<table id="products_table">
+<thead>
+    <tr>
+        <th>ID</th>
+        <th>Imagen</th>
+        <th>Nombre</th>
+        <th>SKU</th>
+        <th>Costo inicial</th>
+        <th>Precio</th>
+        <th>Mínimo</th>
+        <th>Categoría</th>
+        <th>Subcategoría</th>
+        <th>Activo</th>
+        <th>Acciones</th>
+    </tr>
+</thead>
+<tbody>
+<?php if (empty($products)): ?>
+    <tr><td colspan="11" style="text-align:center;color:#666;padding:18px;">No hay productos activos en el listado.</td></tr>
+<?php else: ?>
+    <?php foreach ($products as $p): $pid = (int)$p['id']; ?>
+    <tr>
+        <td><?= $pid ?></td>
+        <td><?php if (!empty($p['main_image'])): ?><img class="thumb" src="/mi_tienda/uploads/products/<?= htmlspecialchars($p['main_image'], ENT_QUOTES, 'UTF-8') ?>" alt=""><?php else: ?>-<?php endif; ?></td>
+        <td><?= htmlspecialchars($p['name'], ENT_QUOTES, 'UTF-8') ?></td>
+        <td><?= htmlspecialchars($p['sku'], ENT_QUOTES, 'UTF-8') ?></td>
+        <td>$<?= number_format((float)($p['cost_initial']??0),2) ?></td>
+        <td>$<?= number_format((float)($p['price']??0),2) ?></td>
+        <td><?= (int)($p['min_quantity']??0) ?></td>
+        <td><?= htmlspecialchars($p['category_name']??'-', ENT_QUOTES, 'UTF-8') ?></td>
+        <td><?= htmlspecialchars($p['subcategory_name']??'-', ENT_QUOTES, 'UTF-8') ?></td>
+        <td><?= !empty($p['active'])?'✅':'❌' ?></td>
+        <td>
+            <a class="btn btn-edit" href="/mi_tienda/admin/productos.php?action=edit&id=<?= $pid ?>">Editar</a>
+            <form method="POST" action="/mi_tienda/admin/productos.php?action=toggle" class="inline-action-form">
+                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+                <input type="hidden" name="id" value="<?= $pid ?>">
+                <button type="submit" class="btn btn-toggle">Activar/Desactivar</button>
+            </form>
+            <form method="POST" action="/mi_tienda/admin/productos.php?action=delete" class="inline-action-form" onsubmit="return confirm('¿Enviar este producto a la Lista Negra? Dejará de verse en el catálogo y en el POS, pero conservará su historial.')">
+                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+                <input type="hidden" name="id" value="<?= $pid ?>">
+                <button type="submit" class="btn btn-delete">Eliminar</button>
+            </form>
+        </td>
+    </tr>
+    <?php endforeach; ?>
+<?php endif; ?>
+</tbody>
+</table>
+
+<!-- RECUADRO: LISTA NEGRA / PRODUCTOS ELIMINADOS VISUALMENTE -->
+<div class="blacklist-box">
+    <h3>
+        <span>🚫 Lista Negra — Productos Eliminados del Listado</span>
+        <span class="blacklist-badge"><?= count($blacklistedProducts) ?> producto(s)</span>
+    </h3>
+    <p class="small" style="margin:0 0 10px 0;color:#7f1d1d;">
+        Estos productos fueron retirados del catálogo y del Punto de Venta, pero sus registros e IDs permanecen protegidos para no dañar facturas ni movimientos históricos. Puedes restaurarlos en cualquier momento.
+    </p>
+    <table class="blacklist-table">
+        <thead>
+            <tr>
+                <th>ID</th>
+                <th>Imagen</th>
+                <th>Nombre</th>
+                <th>SKU</th>
+                <th>Costo inicial</th>
+                <th>Precio</th>
+                <th>Categoría / Subcategoría</th>
+                <th>Eliminado el</th>
+                <th>Acciones</th>
+            </tr>
+        </thead>
+        <tbody>
+            <?php if (empty($blacklistedProducts)): ?>
+                <tr>
+                    <td colspan="9" style="text-align:center;padding:16px;color:#991b1b;">
+                        La lista negra está vacía. No hay productos eliminados.
+                    </td>
+                </tr>
+            <?php else: ?>
+                <?php foreach ($blacklistedProducts as $bp): $bpid = (int)$bp['id']; ?>
+                <tr>
+                    <td><strong>#<?= $bpid ?></strong></td>
+                    <td>
+                        <?php if (!empty($bp['main_image'])): ?>
+                            <img class="thumb" src="/mi_tienda/uploads/products/<?= htmlspecialchars($bp['main_image'], ENT_QUOTES, 'UTF-8') ?>" alt="">
+                        <?php else: ?>-<?php endif; ?>
+                    </td>
+                    <td><?= htmlspecialchars($bp['name'], ENT_QUOTES, 'UTF-8') ?></td>
+                    <td><?= htmlspecialchars($bp['sku'], ENT_QUOTES, 'UTF-8') ?></td>
+                    <td>$<?= number_format((float)($bp['cost_initial'] ?? 0), 2) ?></td>
+                    <td>$<?= number_format((float)($bp['price'] ?? 0), 2) ?></td>
+                    <td>
+                        <?= htmlspecialchars($bp['category_name'] ?? '-', ENT_QUOTES, 'UTF-8') ?>
+                        <?= !empty($bp['subcategory_name']) ? ' / ' . htmlspecialchars($bp['subcategory_name'], ENT_QUOTES, 'UTF-8') : '' ?>
+                    </td>
+                    <td><?= !empty($bp['deleted_at']) ? date('d/m/Y H:i', strtotime($bp['deleted_at'])) : '—' ?></td>
+                    <td>
+                        <form method="POST" action="/mi_tienda/admin/productos.php?action=restore" class="inline-action-form" onsubmit="return confirm('¿Restaurar este producto y volver a mostrarlo en la lista principal?')">
+                            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+                            <input type="hidden" name="id" value="<?= $bpid ?>">
+                            <button type="submit" class="btn btn-restore">♻️ Restaurar</button>
+                        </form>
+                    </td>
+                </tr>
+                <?php endforeach; ?>
+            <?php endif; ?>
+        </tbody>
+    </table>
+</div>
+
 <script>
 (function(){
  const input=document.getElementById('product_search'),btnSearch=document.getElementById('product_search_btn'),btnClear=document.getElementById('product_clear_btn'),info=document.getElementById('product_search_info'),tbody=document.querySelector('#products_table tbody');if(!input||!tbody)return;
  function escapeHtml(value){const div=document.createElement('div');div.textContent=String(value??'');return div.innerHTML;}
- let timer=null;const wait=300;function setInfo(t){if(info)info.textContent=t;}function renderRows(products){tbody.innerHTML='';if(!Array.isArray(products)||!products.length){tbody.innerHTML='<tr><td colspan="11" style="text-align:center;opacity:.8;">No se encontraron productos</td></tr>';return;}const frag=document.createDocumentFragment();products.forEach(p=>{const tr=document.createElement('tr'),id=Number(p.id)||0,img=p.main_image?'<img class="thumb" src="/mi_tienda/uploads/products/'+escapeHtml(p.main_image)+'" alt="">':'-',actions='<a class="btn btn-edit" href="/mi_tienda/admin/productos.php?action=edit&id='+id+'">Editar</a> <a class="btn btn-toggle" href="/mi_tienda/admin/productos.php?action=toggle&id='+id+'">Activar/Desactivar</a> <a class="btn btn-delete" href="/mi_tienda/admin/productos.php?action=delete&id='+id+'" onclick="return confirm(\'¿Eliminar producto e imágenes?\')">Eliminar</a>';tr.innerHTML='<td>'+id+'</td><td>'+img+'</td><td>'+escapeHtml(p.name)+'</td><td>'+escapeHtml(p.sku)+'</td><td>$'+Number(p.cost_initial||0).toFixed(2)+'</td><td>$'+Number(p.price||0).toFixed(2)+'</td><td>'+Number(p.min_quantity||0)+'</td><td>'+escapeHtml(p.category_name||'-')+'</td><td>'+escapeHtml(p.subcategory_name||'-')+'</td><td>'+(Number(p.active)?'✅':'❌')+'</td><td>'+actions+'</td>';frag.appendChild(tr);});tbody.appendChild(frag);}
+ let timer=null;const wait=300;function setInfo(t){if(info)info.textContent=t;}
+ function renderRows(products){
+     tbody.innerHTML='';
+     if(!Array.isArray(products)||!products.length){
+         tbody.innerHTML='<tr><td colspan="11" style="text-align:center;opacity:.8;">No se encontraron productos</td></tr>';
+         return;
+     }
+     const frag=document.createDocumentFragment();
+     products.forEach(p=>{
+         if (p.deleted_at) return;
+         const tr=document.createElement('tr'),
+               id=Number(p.id)||0,
+               img=p.main_image?'<img class="thumb" src="/mi_tienda/uploads/products/'+encodeURIComponent(p.main_image)+'" alt="">':'-',
+               csrf=escapeHtml(PRODUCTS_CSRF_TOKEN),
+               actions=
+                 '<a class="btn btn-edit" href="/mi_tienda/admin/productos.php?action=edit&id='+id+'">Editar</a> ' +
+                 '<form method="POST" action="/mi_tienda/admin/productos.php?action=toggle" class="inline-action-form">' +
+                   '<input type="hidden" name="csrf_token" value="'+csrf+'">' +
+                   '<input type="hidden" name="id" value="'+id+'">' +
+                   '<button type="submit" class="btn btn-toggle">Activar/Desactivar</button>' +
+                 '</form> ' +
+                 '<form method="POST" action="/mi_tienda/admin/productos.php?action=delete" class="inline-action-form" onsubmit="return confirm(\'¿Enviar este producto a la Lista Negra?\')">' +
+                   '<input type="hidden" name="csrf_token" value="'+csrf+'">' +
+                   '<input type="hidden" name="id" value="'+id+'">' +
+                   '<button type="submit" class="btn btn-delete">Eliminar</button>' +
+                 '</form>';
+         tr.innerHTML='<td>'+id+'</td><td>'+img+'</td><td>'+escapeHtml(p.name)+'</td><td>'+escapeHtml(p.sku)+'</td><td>$'+Number(p.cost_initial||0).toFixed(2)+'</td><td>$'+Number(p.price||0).toFixed(2)+'</td><td>'+Number(p.min_quantity||0)+'</td><td>'+escapeHtml(p.category_name||'-')+'</td><td>'+escapeHtml(p.subcategory_name||'-')+'</td><td>'+(Number(p.active)?'✅':'❌')+'</td><td>'+actions+'</td>';
+         frag.appendChild(tr);
+     });
+     tbody.appendChild(frag);
+ }
  function fetchProducts(q){setInfo('Buscando...');fetch('/mi_tienda/admin/ajax/search_products.php?q='+encodeURIComponent(q)).then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}).then(data=>{renderRows(Array.isArray(data)?data:[]);setInfo(Array.isArray(data)?data.length+' resultado(s)':'Sin resultados');}).catch(e=>{console.error('search error',e);setInfo('Error al buscar');});}
  input.addEventListener('input',()=>{clearTimeout(timer);timer=setTimeout(()=>{const q=input.value.trim();if(!q)return setInfo('Escribe para buscar');fetchProducts(q);},wait);});if(btnSearch)btnSearch.addEventListener('click',()=>{clearTimeout(timer);const q=input.value.trim();if(!q)return setInfo('Ingrese término de búsqueda');fetchProducts(q);});if(btnClear)btnClear.addEventListener('click',()=>{input.value='';window.location.href=window.location.pathname;});
 })();
