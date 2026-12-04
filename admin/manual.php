@@ -1,7 +1,7 @@
 <?php
 /**
  * =====================================================================================
- * MANUAL INTERACTIVO DE USUARIO Y OPERACIÓN EN CAJA (admin/manual.php)
+ * MANUAL INTERACTIVO DE USUARIO, VIDEOS DE CAPACITACIÓN Y OPERACIÓN EN CAJA (admin/manual.php)
  * =====================================================================================
  */
 
@@ -10,6 +10,7 @@ ini_set('display_startup_errors', 0);
 error_reporting(E_ALL);
 
 require_once __DIR__ . '/../includes/auth_functions.php';
+require_once __DIR__ . '/../includes/db.php';
 
 // Administradores (1), Supervisores (2) y Cajeros (3) pueden consultar el manual
 require_role([1, 2, 3]);
@@ -18,14 +19,138 @@ if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
 
+// Cabeceras de seguridad HTTP (permite iframes de YouTube en esta vista)
 header('X-Frame-Options: SAMEORIGIN');
 header('X-Content-Type-Options: nosniff');
 header('Referrer-Policy: same-origin');
 header('Permissions-Policy: geolocation=(), microphone=(), camera=()');
 
+if (empty($_SESSION['csrf_token'])) {
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+}
+$csrfToken = $_SESSION['csrf_token'];
+
+function verifyManualCsrf(?string $token): bool {
+    return is_string($token)
+        && isset($_SESSION['csrf_token'])
+        && hash_equals($_SESSION['csrf_token'], $token);
+}
+
+/**
+ * Extrae el ID de 11 caracteres de cualquier URL válida de YouTube
+ * Soporta: youtube.com/watch?v=, youtu.be/, youtube.com/embed/, youtube.com/shorts/, youtube.com/live/
+ */
+function extractYoutubeId(string $url): ?string {
+    $url = trim($url);
+    if ($url === '') return null;
+
+    if (preg_match('/^[a-zA-Z0-9_-]{11}$/', $url)) {
+        return $url;
+    }
+
+    $pattern = '%(?:youtube(?:-nocookie)?\.com/(?:[^/]+/.+/|(?:v|e(?:mbed)?|shorts|live)/|.*[?&]v=)|youtu\.be/)([^"&?/ ]{11})%i';
+    if (preg_match($pattern, $url, $matches)) {
+        return $matches[1];
+    }
+
+    return null;
+}
+
+$pdo = DB::getConnection();
+
+$user_id   = (int)($_SESSION['user']['id'] ?? $_SESSION['user_id'] ?? 0);
 $user_name = $_SESSION['user']['name'] ?? $_SESSION['user_name'] ?? 'Usuario';
 $user_role = (int)($_SESSION['user']['role_id'] ?? $_SESSION['role_id'] ?? 3);
 $is_admin  = ($user_role === 1);
+
+// Crear automáticamente la tabla de videos de capacitación si aún no existe
+try {
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS training_videos (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            title VARCHAR(150) NOT NULL,
+            description VARCHAR(255) DEFAULT NULL,
+            category VARCHAR(60) DEFAULT 'General',
+            youtube_id VARCHAR(20) NOT NULL,
+            youtube_url VARCHAR(255) NOT NULL,
+            created_by INT DEFAULT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    ");
+} catch (Throwable $e) {
+    error_log('training_videos table init error: ' . $e->getMessage());
+}
+
+$flashSuccess = '';
+$flashError   = '';
+
+// =========================================================================
+// ACCIONES POST (SOLO ADMINISTRADOR): AGREGAR O ELIMINAR VIDEOS DE CAPACITACIÓN
+// =========================================================================
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $action = $_POST['form_action'] ?? '';
+
+    if (!verifyManualCsrf($_POST['csrf_token'] ?? '')) {
+        $flashError = 'Token de seguridad inválido (CSRF). Recargue la página e intente de nuevo.';
+    } elseif (!$is_admin) {
+        $flashError = 'Acceso denegado: solo un Administrador puede agregar o quitar videos de capacitación.';
+    } elseif ($action === 'add_video') {
+        $title       = mb_substr(trim((string)($_POST['video_title'] ?? '')), 0, 150, 'UTF-8');
+        $description = mb_substr(trim((string)($_POST['video_desc'] ?? '')), 0, 255, 'UTF-8');
+        $category    = mb_substr(trim((string)($_POST['video_category'] ?? 'Operación POS')), 0, 60, 'UTF-8');
+        $rawUrl      = mb_substr(trim((string)($_POST['youtube_url'] ?? '')), 0, 255, 'UTF-8');
+
+        $ytId = extractYoutubeId($rawUrl);
+
+        if ($title === '') {
+            $flashError = 'Debe escribir un título para el video de capacitación.';
+        } elseif ($ytId === null) {
+            $flashError = 'La URL de YouTube ingresada no es válida. Copie el enlace completo del video (ej: https://www.youtube.com/watch?v=...).';
+        } else {
+            try {
+                $stmtIns = $pdo->prepare("
+                    INSERT INTO training_videos (title, description, category, youtube_id, youtube_url, created_by, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, NOW())
+                ");
+                $stmtIns->execute([
+                    $title,
+                    $description !== '' ? $description : null,
+                    $category !== '' ? $category : 'General',
+                    $ytId,
+                    $rawUrl,
+                    $user_id ?: null
+                ]);
+                $flashSuccess = "✅ Video de capacitación \"{$title}\" agregado correctamente.";
+            } catch (Throwable $e) {
+                error_log('add_video error: ' . $e->getMessage());
+                $flashError = 'No se pudo guardar el video en la base de datos.';
+            }
+        }
+    } elseif ($action === 'delete_video') {
+        $videoId = (int)($_POST['video_id'] ?? 0);
+        if ($videoId <= 0) {
+            $flashError = 'Video no válido.';
+        } else {
+            try {
+                $stmtDel = $pdo->prepare("DELETE FROM training_videos WHERE id = ?");
+                $stmtDel->execute([$videoId]);
+                $flashSuccess = '🗑️ Video de capacitación eliminado correctamente.';
+            } catch (Throwable $e) {
+                error_log('delete_video error: ' . $e->getMessage());
+                $flashError = 'No se pudo eliminar el video.';
+            }
+        }
+    }
+}
+
+// Cargar videos de capacitación registrados
+$trainingVideos = [];
+try {
+    $stmtVid = $pdo->query("SELECT id, title, description, category, youtube_id, youtube_url, created_at FROM training_videos ORDER BY id DESC");
+    $trainingVideos = $stmtVid->fetchAll(PDO::FETCH_ASSOC);
+} catch (Throwable $e) {
+    $trainingVideos = [];
+}
 ?>
 <!DOCTYPE html>
 <html lang="es">
@@ -109,6 +234,26 @@ $is_admin  = ($user_role === 1);
             padding: 0 20px 40px 20px;
         }
 
+        .alert-success {
+            background: #dcfce7;
+            border: 1px solid #86efac;
+            color: #166534;
+            padding: 12px 16px;
+            border-radius: 8px;
+            margin-bottom: 18px;
+            font-weight: 600;
+        }
+
+        .alert-error {
+            background: #fee2e2;
+            border: 1px solid #fca5a5;
+            color: #991b1b;
+            padding: 12px 16px;
+            border-radius: 8px;
+            margin-bottom: 18px;
+            font-weight: 600;
+        }
+
         .hero {
             background: #fff;
             padding: 25px;
@@ -147,6 +292,249 @@ $is_admin  = ($user_role === 1);
         .search-bar input:focus {
             border-color: var(--primary);
             box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
+        }
+
+        /* SECCIÓN DE VIDEOS DE CAPACITACIÓN (YOUTUBE) */
+        .videos-section {
+            background: #fff;
+            border-radius: 12px;
+            border: 1px solid var(--border);
+            padding: 22px;
+            margin-bottom: 28px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.04);
+            border-top: 4px solid #dc2626;
+        }
+
+        .videos-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 12px;
+            margin-bottom: 16px;
+            padding-bottom: 12px;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .videos-header h3 {
+            margin: 0;
+            font-size: 19px;
+            color: var(--dark);
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .btn-add-video {
+            background: #dc2626;
+            color: #fff;
+            border: none;
+            padding: 9px 15px;
+            border-radius: 6px;
+            font-size: 13px;
+            font-weight: 700;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .btn-add-video:hover {
+            background: #b91c1c;
+        }
+
+        .videos-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+            gap: 18px;
+        }
+
+        .video-card {
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            overflow: hidden;
+            background: #f8fafc;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            transition: transform 0.2s, box-shadow 0.2s;
+        }
+
+        .video-card:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 8px 16px rgba(0,0,0,0.08);
+        }
+
+        .video-thumb-wrap {
+            position: relative;
+            width: 100%;
+            aspect-ratio: 16 / 9;
+            background: #0f172a;
+            cursor: pointer;
+            overflow: hidden;
+        }
+
+        .video-thumb-wrap img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            opacity: 0.9;
+            transition: opacity 0.2s, transform 0.2s;
+        }
+
+        .video-thumb-wrap:hover img {
+            opacity: 1;
+            transform: scale(1.03);
+        }
+
+        .play-overlay-btn {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            width: 56px;
+            height: 40px;
+            background: rgba(220, 38, 38, 0.92);
+            border-radius: 10px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #fff;
+            font-size: 20px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.35);
+        }
+
+        .video-cat-badge {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            background: rgba(15, 23, 42, 0.85);
+            color: #fff;
+            font-size: 11px;
+            font-weight: 700;
+            padding: 3px 8px;
+            border-radius: 6px;
+        }
+
+        .video-body {
+            padding: 14px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            flex: 1;
+        }
+
+        .video-title {
+            margin: 0;
+            font-size: 16px;
+            font-weight: 700;
+            color: var(--dark);
+        }
+
+        .video-desc {
+            margin: 0;
+            font-size: 13px;
+            color: #64748b;
+            line-height: 1.45;
+            flex: 1;
+        }
+
+        .video-actions {
+            display: flex;
+            gap: 8px;
+            margin-top: 6px;
+        }
+
+        .btn-watch {
+            flex: 1;
+            background: #0f172a;
+            color: #fff;
+            border: none;
+            padding: 8px 12px;
+            border-radius: 6px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
+        .btn-watch:hover {
+            background: #1e293b;
+        }
+
+        .btn-del-video {
+            background: #fee2e2;
+            color: #991b1b;
+            border: 1px solid #fca5a5;
+            padding: 8px 11px;
+            border-radius: 6px;
+            font-size: 13px;
+            font-weight: 700;
+            cursor: pointer;
+        }
+
+        .btn-del-video:hover {
+            background: #fecaca;
+        }
+
+        .empty-videos-box {
+            text-align: center;
+            padding: 24px;
+            color: #64748b;
+            background: #f8fafc;
+            border-radius: 8px;
+            border: 1px dashed #cbd5e1;
+            font-size: 14px;
+        }
+
+        /* REPRODUCTOR DE VIDEO EN MODAL */
+        .video-player-container {
+            position: relative;
+            width: 100%;
+            padding-bottom: 56.25%;
+            background: #000;
+            border-radius: 8px;
+            overflow: hidden;
+        }
+
+        .video-player-container iframe {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            border: 0;
+        }
+
+        .form-group {
+            margin-bottom: 14px;
+        }
+
+        .form-group label {
+            display: block;
+            font-size: 12px;
+            font-weight: 700;
+            color: #334155;
+            margin-bottom: 5px;
+        }
+
+        .form-group input, .form-group select, .form-group textarea {
+            width: 100%;
+            padding: 9px 12px;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            font-size: 14px;
+            box-sizing: border-box;
+            font-family: inherit;
+        }
+
+        /* MÓDULOS DE LECTURA RÁPIDA */
+        .section-heading {
+            font-size: 18px;
+            color: var(--dark);
+            margin: 0 0 16px 0;
+            display: flex;
+            align-items: center;
+            gap: 8px;
         }
 
         .modules-grid {
@@ -255,7 +643,7 @@ $is_admin  = ($user_role === 1);
             left: 0;
             right: 0;
             bottom: 0;
-            background: rgba(15, 23, 42, 0.6);
+            background: rgba(15, 23, 42, 0.65);
             display: none;
             justify-content: center;
             align-items: center;
@@ -267,9 +655,9 @@ $is_admin  = ($user_role === 1);
         .modal-content {
             background: #fff;
             border-radius: 12px;
-            max-width: 780px;
+            max-width: 820px;
             width: 100%;
-            max-height: 85vh;
+            max-height: 88vh;
             overflow-y: auto;
             box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.2);
             animation: fadeIn 0.2s ease-out;
@@ -281,7 +669,7 @@ $is_admin  = ($user_role === 1);
         }
 
         .modal-header {
-            padding: 20px 25px;
+            padding: 18px 24px;
             border-bottom: 1px solid var(--border);
             display: flex;
             justify-content: space-between;
@@ -294,7 +682,7 @@ $is_admin  = ($user_role === 1);
 
         .modal-header h3 {
             margin: 0;
-            font-size: 20px;
+            font-size: 19px;
             color: var(--dark);
             display: flex;
             align-items: center;
@@ -304,7 +692,7 @@ $is_admin  = ($user_role === 1);
         .modal-close {
             background: none;
             border: none;
-            font-size: 24px;
+            font-size: 26px;
             cursor: pointer;
             color: #94a3b8;
             padding: 0;
@@ -316,7 +704,7 @@ $is_admin  = ($user_role === 1);
         }
 
         .modal-body {
-            padding: 25px;
+            padding: 22px 24px;
             line-height: 1.7;
             color: #334155;
         }
@@ -388,7 +776,7 @@ $is_admin  = ($user_role === 1);
 <body>
 
 <header>
-    <h1>📖 Guía Rápida para Cajeros y Operación</h1>
+    <h1>📖 Guía Rápida y Capacitación en Video</h1>
     <div class="header-actions">
         <?php if ($is_admin): ?>
             <a href="dashboard.php" class="back-btn secondary">📊 Dashboard</a>
@@ -402,19 +790,96 @@ $is_admin  = ($user_role === 1);
 </header>
 
 <div class="container">
+
+    <?php if ($flashSuccess !== ''): ?>
+        <div class="alert-success"><?= htmlspecialchars($flashSuccess) ?></div>
+    <?php endif; ?>
+    <?php if ($flashError !== ''): ?>
+        <div class="alert-error"><?= htmlspecialchars($flashError) ?></div>
+    <?php endif; ?>
+
     <div class="hero">
         <h2>Hola, <?= htmlspecialchars($user_name, ENT_QUOTES, 'UTF-8') ?> 👋</h2>
-        <p>Aquí encontrarás los pasos sencillos para atender en caja: cómo registrar ventas, cobrar transferencias individuales o múltiples (Nequi/Bancolombia/DaviPlata), vincular transferencias que llegan tarde, dar vueltos de excedentes en transferencias, anular facturas y hacer tu cierre de turno sin descuadres.</p>
+        <p>Aquí encontrarás los <strong>videos de capacitación</strong> y los pasos sencillos para atender en caja: registrar ventas, cobrar transferencias individuales o múltiples, vincular transferencias que llegan tarde, dar vueltos de excedentes, anular facturas y hacer tu cierre de turno sin descuadres.</p>
     </div>
 
     <div class="search-bar">
-        <input type="text" id="manualSearch" placeholder="🔍 ¿Qué necesitas hacer? (ej: varias transferencias, vinculacion tardia, vuelto transferencia, pico, anular factura, cierre de caja)..." onkeyup="filterModules()">
+        <input type="text" id="manualSearch" placeholder="🔍 ¿Qué necesitas aprender? (ej: video capacitación, varias transferencias, vinculacion tardia, vuelto, cierre de caja)..." onkeyup="filterModules()">
     </div>
+
+    <!-- =========================================================================
+         SECCIÓN DE VIDEOS DE CAPACITACIÓN (YOUTUBE)
+         ========================================================================= -->
+    <div class="videos-section" id="videos-section">
+        <div class="videos-header">
+            <div>
+                <h3>🎥 Videos de Capacitación del Sistema</h3>
+                <small style="color:#64748b;">Haz clic en cualquier video para verlo aquí mismo sin salir del sistema.</small>
+            </div>
+            <?php if ($is_admin): ?>
+                <button type="button" class="btn-add-video" onclick="openModal('modal-add-video')">
+                    ➕ Agregar Video de YouTube
+                </button>
+            <?php endif; ?>
+        </div>
+
+        <?php if (empty($trainingVideos)): ?>
+            <div class="empty-videos-box">
+                Aún no hay videos de capacitación publicados.
+                <?php if ($is_admin): ?>
+                    <br>Haz clic en <strong>"➕ Agregar Video de YouTube"</strong> para pegar el enlace de tu primer tutorial.
+                <?php endif; ?>
+            </div>
+        <?php else: ?>
+            <div class="videos-grid">
+                <?php foreach ($trainingVideos as $vid):
+                    $vidId    = (int)$vid['id'];
+                    $ytId     = htmlspecialchars($vid['youtube_id'], ENT_QUOTES, 'UTF-8');
+                    $vTitle   = htmlspecialchars($vid['title'], ENT_QUOTES, 'UTF-8');
+                    $vDesc    = htmlspecialchars((string)($vid['description'] ?? ''), ENT_QUOTES, 'UTF-8');
+                    $vCat     = htmlspecialchars((string)($vid['category'] ?? 'General'), ENT_QUOTES, 'UTF-8');
+                    $keywords = htmlspecialchars(mb_strtolower($vid['title'] . ' ' . ($vid['description'] ?? '') . ' ' . ($vid['category'] ?? '') . ' video capacitacion youtube', 'UTF-8'), ENT_QUOTES, 'UTF-8');
+                ?>
+                    <div class="video-card searchable-item" data-keywords="<?= $keywords ?>">
+                        <div class="video-thumb-wrap" onclick="playYoutubeVideo('<?= $ytId ?>', '<?= htmlspecialchars(addslashes($vid['title']), ENT_QUOTES, 'UTF-8') ?>', '<?= htmlspecialchars(addslashes((string)($vid['description'] ?? '')), ENT_QUOTES, 'UTF-8') ?>')">
+                            <img src="https://i.ytimg.com/vi/<?= $ytId ?>/hqdefault.jpg" alt="<?= $vTitle ?>" loading="lazy">
+                            <span class="video-cat-badge"><?= $vCat ?></span>
+                            <div class="play-overlay-btn">▶</div>
+                        </div>
+                        <div class="video-body">
+                            <h4 class="video-title"><?= $vTitle ?></h4>
+                            <?php if ($vDesc !== ''): ?>
+                                <p class="video-desc"><?= $vDesc ?></p>
+                            <?php endif; ?>
+                            <div class="video-actions">
+                                <button type="button" class="btn-watch" onclick="playYoutubeVideo('<?= $ytId ?>', '<?= htmlspecialchars(addslashes($vid['title']), ENT_QUOTES, 'UTF-8') ?>', '<?= htmlspecialchars(addslashes((string)($vid['description'] ?? '')), ENT_QUOTES, 'UTF-8') ?>')">
+                                    ▶ Ver Capacitación
+                                </button>
+                                <?php if ($is_admin): ?>
+                                    <form method="POST" style="margin:0;" onsubmit="return confirm('¿Seguro que deseas quitar este video de capacitación del manual?');">
+                                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+                                        <input type="hidden" name="form_action" value="delete_video">
+                                        <input type="hidden" name="video_id" value="<?= $vidId ?>">
+                                        <button type="submit" class="btn-del-video" title="Quitar video">🗑️</button>
+                                    </form>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+                    </div>
+                <?php endforeach; ?>
+            </div>
+        <?php endif; ?>
+    </div>
+
+    <!-- =========================================================================
+         GUÍAS PASO A PASO POR MÓDULO
+         ========================================================================= -->
+    <h3 class="section-heading">📚 Guías Rápidas Paso a Paso</h3>
 
     <div class="modules-grid">
 
         <!-- MÓDULO 1: VENTAS Y COBROS EN CAJA -->
-        <div class="card" data-keywords="pos ventas caja productos facturacion cobrar efectivo nequi daviplata bancolombia transferencia pago virtual mixto">
+        <div class="card searchable-item" data-keywords="pos ventas caja productos facturacion cobrar efectivo nequi daviplata bancolombia transferencia pago virtual mixto">
             <span class="card-badge badge-new">Importante</span>
             <div>
                 <div class="card-header">
@@ -427,20 +892,20 @@ $is_admin  = ($user_role === 1);
         </div>
 
         <!-- MÓDULO 2: PAGOS VIRTUALES MÚLTIPLES Y EXCEDENTES -->
-        <div class="card" data-keywords="transferencia nequi bancolombia daviplata pago virtual varias transferencias abonos multiples vuelto pico excedente demora celular señal tardia vincular 1 hora">
+        <div class="card searchable-item" data-keywords="transferencia nequi bancolombia daviplata pago virtual varias transferencias abonos multiples vuelto pico excedente demora celular señal tardia vincular 1 hora">
             <span class="card-badge badge-updated">Actualizado</span>
             <div>
                 <div class="card-header">
                     <div class="card-icon">📲</div>
                     <h3 class="card-title">Transferencias Múltiples y Vueltos</h3>
                 </div>
-                <p class="card-desc">Cómo seleccionar una o varias transferencias para una misma factura, vincular transferencias tardías (< 1h) y dar vuelto si transfieren de más.</p>
+                <p class="card-desc">Cómo seleccionar una o varias transferencias para una misma factura, vincular transferencias tardías (&lt; 1h) y dar vuelto si transfieren de más.</p>
             </div>
             <button class="btn-open" onclick="openModal('modal-transferencias')">Ver Pasos ➔</button>
         </div>
 
         <!-- MÓDULO 3: APERTURA Y CIERRE DE CAJA -->
-        <div class="card" data-keywords="caja arqueo apertura cierre efectivo billetes monedas dinero reporte descuadre sobrante faltante pico vuelto transferencia">
+        <div class="card searchable-item" data-keywords="caja arqueo apertura cierre efectivo billetes monedas dinero reporte descuadre sobrante faltante pico vuelto transferencia">
             <span class="card-badge badge-updated">Actualizado</span>
             <div>
                 <div class="card-header">
@@ -453,7 +918,7 @@ $is_admin  = ($user_role === 1);
         </div>
 
         <!-- MÓDULO 4: HISTORIAL, ANULACIONES Y AUDITORÍA -->
-        <div class="card" data-keywords="anular factura cancelar listado facturas liberar transferencia disponible reporte bancario auditoria">
+        <div class="card searchable-item" data-keywords="anular factura cancelar listado facturas liberar transferencia disponible reporte bancario auditoria devuelta cliente">
             <span class="card-badge badge-new">Nuevo</span>
             <div>
                 <div class="card-header">
@@ -466,7 +931,7 @@ $is_admin  = ($user_role === 1);
         </div>
 
         <!-- MÓDULO 5: CREACIÓN DE CLIENTES -->
-        <div class="card" data-keywords="clientes cliente crear registrar pos cedula nit consumidor final correo telefono direccion factura">
+        <div class="card searchable-item" data-keywords="clientes cliente crear registrar pos cedula nit consumidor final correo telefono direccion factura">
             <div>
                 <div class="card-header">
                     <div class="card-icon">👤</div>
@@ -478,7 +943,7 @@ $is_admin  = ($user_role === 1);
         </div>
 
         <!-- MÓDULO 6: PRODUCTOS RETIRADOS / CATÁLOGO -->
-        <div class="card" data-keywords="producto no aparece buscador catalogo lista negra descontinuado agotado presentacion paquete unidad">
+        <div class="card searchable-item" data-keywords="producto no aparece buscador catalogo lista negra descontinuado agotado presentacion paquete unidad">
             <div>
                 <div class="card-header">
                     <div class="card-icon">🏷️</div>
@@ -490,7 +955,7 @@ $is_admin  = ($user_role === 1);
         </div>
 
         <!-- MÓDULO 7: COMPRAS Y RECEPCIÓN DE MERCANCÍA -->
-        <div class="card" data-keywords="compras proveedores facturas mercancia inventario cajas unidades recibo">
+        <div class="card searchable-item" data-keywords="compras proveedores facturas mercancia inventario cajas unidades recibo">
             <div>
                 <div class="card-header">
                     <div class="card-icon">📦</div>
@@ -502,7 +967,7 @@ $is_admin  = ($user_role === 1);
         </div>
 
         <!-- MÓDULO 8: IMPRESIÓN DE TIRILLAS -->
-        <div class="card" data-keywords="impresion reimpresion tirilla ticket recibo factura soporte gasto anulada remitente vuelto">
+        <div class="card searchable-item" data-keywords="impresion reimpresion tirilla ticket recibo factura soporte gasto anulada remitente vuelto">
             <span class="card-badge badge-updated">Actualizado</span>
             <div>
                 <div class="card-header">
@@ -520,6 +985,76 @@ $is_admin  = ($user_role === 1);
 
     </div>
 </div>
+
+<!-- =========================================================================
+     MODAL REPRODUCTOR DE VIDEO YOUTUBE
+     ========================================================================= -->
+<div id="modal-video-player" class="modal-overlay">
+    <div class="modal-content" style="max-width: 880px;">
+        <div class="modal-header">
+            <h3 id="player-video-title">🎥 Video de Capacitación</h3>
+            <button class="modal-close" onclick="closeVideoPlayer()">&times;</button>
+        </div>
+        <div class="modal-body">
+            <div class="video-player-container">
+                <iframe id="youtube-iframe" src="" title="Video de Capacitación" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen></iframe>
+            </div>
+            <p id="player-video-desc" style="margin-top:14px; margin-bottom:0; color:#475569; font-size:14px;"></p>
+        </div>
+    </div>
+</div>
+
+<?php if ($is_admin): ?>
+<!-- =========================================================================
+     MODAL AGREGAR VIDEO DE YOUTUBE (SOLO ADMINISTRADOR)
+     ========================================================================= -->
+<div id="modal-add-video" class="modal-overlay">
+    <div class="modal-content" style="max-width: 540px;">
+        <div class="modal-header">
+            <h3>➕ Agregar Video de Capacitación (YouTube)</h3>
+            <button class="modal-close" onclick="closeModal('modal-add-video')">&times;</button>
+        </div>
+        <div class="modal-body">
+            <form method="POST">
+                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+                <input type="hidden" name="form_action" value="add_video">
+
+                <div class="form-group">
+                    <label for="video_title">Título del Video (Obligatorio):</label>
+                    <input type="text" id="video_title" name="video_title" maxlength="150" required placeholder="Ej: Capacitación Completa de Caja POS y Transferencias">
+                </div>
+
+                <div class="form-group">
+                    <label for="youtube_url">Enlace / URL de YouTube (Obligatorio):</label>
+                    <input type="url" id="youtube_url" name="youtube_url" maxlength="255" required placeholder="https://www.youtube.com/watch?v=... o https://youtu.be/...">
+                    <small style="color:#64748b; display:block; margin-top:4px;">Puedes subir tu video a YouTube en modo <strong>"Oculto / No listado"</strong> para que solo lo vean quienes entren a este manual.</small>
+                </div>
+
+                <div class="form-group">
+                    <label for="video_category">Módulo / Categoría:</label>
+                    <select id="video_category" name="video_category">
+                        <option value="Operación POS">🛒 Operación POS y Ventas</option>
+                        <option value="Transferencias y Pagos">📲 Transferencias y Pagos Virtuales</option>
+                        <option value="Cierre de Caja">💵 Apertura y Cierre de Caja</option>
+                        <option value="Inventario y Compras">📦 Inventario y Compras</option>
+                        <option value="General">📖 Capacitación General</option>
+                    </select>
+                </div>
+
+                <div class="form-group">
+                    <label for="video_desc">Descripción breve (Opcional):</label>
+                    <textarea id="video_desc" name="video_desc" rows="2" maxlength="255" placeholder="Ej: Explica cómo cobrar con varias transferencias, dar vueltos de picos y cerrar turno."></textarea>
+                </div>
+
+                <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:16px;">
+                    <button type="button" class="back-btn secondary" style="border:none; cursor:pointer;" onclick="closeModal('modal-add-video')">Cancelar</button>
+                    <button type="submit" class="btn-add-video">Guardar Video</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+<?php endif; ?>
 
 <!-- ================= MODALES CON EL CONTENIDO DEL MANUAL ================= -->
 
@@ -767,15 +1302,44 @@ function closeModal(modalId) {
     if (modal) modal.style.display = 'none';
 }
 
+function playYoutubeVideo(youtubeId, title, desc) {
+    const modal = document.getElementById('modal-video-player');
+    const iframe = document.getElementById('youtube-iframe');
+    const titleEl = document.getElementById('player-video-title');
+    const descEl = document.getElementById('player-video-desc');
+
+    if (!modal || !iframe) return;
+
+    titleEl.textContent = '🎥 ' + (title || 'Video de Capacitación');
+    descEl.textContent = desc || '';
+    iframe.src = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(youtubeId) + '?autoplay=1&rel=0';
+    modal.style.display = 'flex';
+}
+
+function closeVideoPlayer() {
+    const modal = document.getElementById('modal-video-player');
+    const iframe = document.getElementById('youtube-iframe');
+    if (iframe) iframe.src = ''; // Detener reproducción y audio al cerrar
+    if (modal) modal.style.display = 'none';
+}
+
 document.addEventListener('keydown', function(event) {
     if (event.key === 'Escape') {
+        closeVideoPlayer();
         document.querySelectorAll('.modal-overlay').forEach(modal => {
-            modal.style.display = 'none';
+            if (modal.id !== 'modal-video-player') {
+                modal.style.display = 'none';
+            }
         });
     }
 });
 
 window.onclick = function(event) {
+    const videoModal = document.getElementById('modal-video-player');
+    if (event.target === videoModal) {
+        closeVideoPlayer();
+        return;
+    }
     const modals = document.querySelectorAll('.modal-overlay');
     modals.forEach(modal => {
         if (event.target === modal) {
@@ -786,20 +1350,19 @@ window.onclick = function(event) {
 
 function filterModules() {
     const input = document.getElementById('manualSearch').value.toLowerCase().trim();
-    const cards = document.querySelectorAll('.card');
+    const items = document.querySelectorAll('.searchable-item');
     const noResults = document.getElementById('noResultsBox');
     let visibleCount = 0;
 
-    cards.forEach(card => {
-        const keywords = (card.getAttribute('data-keywords') || '').toLowerCase();
-        const title = card.querySelector('.card-title').textContent.toLowerCase();
-        const desc = card.querySelector('.card-desc').textContent.toLowerCase();
+    items.forEach(item => {
+        const keywords = (item.getAttribute('data-keywords') || '').toLowerCase();
+        const text = item.textContent.toLowerCase();
 
-        if (keywords.includes(input) || title.includes(input) || desc.includes(input)) {
-            card.style.display = 'flex';
+        if (keywords.includes(input) || text.includes(input)) {
+            item.style.display = 'flex';
             visibleCount++;
         } else {
-            card.style.display = 'none';
+            item.style.display = 'none';
         }
     });
 
