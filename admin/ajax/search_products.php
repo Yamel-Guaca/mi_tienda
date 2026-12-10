@@ -8,17 +8,29 @@ error_reporting(E_ALL);
 require_once __DIR__ . '/../../includes/auth_functions.php';
 require_once __DIR__ . '/../../includes/db.php';
 
-// 1. Verificar sesión y rol antes de responder cualquier dato
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
 
-$roleId = (int)($_SESSION['user']['role_id'] ?? $_SESSION['role_id'] ?? 0);
-if ($roleId !== 1) {
+// 1. Verificar sesión y rol usando la misma lógica que productos.php
+// Si require_role() redirige en lugar de devolver 403, validamos primero la sesión:
+if (empty($_SESSION['user']) && empty($_SESSION['user_id']) && empty($_SESSION['role_id'])) {
     http_response_code(403);
     header('Content-Type: application/json; charset=utf-8');
-    echo json_encode(['error' => 'Acceso no autorizado']);
+    echo json_encode(['error' => 'Sesión no iniciada']);
     exit;
+}
+
+if (function_exists('require_role')) {
+    require_role([1]);
+} else {
+    $roleId = (int)($_SESSION['user']['role_id'] ?? $_SESSION['role_id'] ?? 0);
+    if ($roleId !== 1) {
+        http_response_code(403);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['error' => 'Acceso no autorizado']);
+        exit;
+    }
 }
 
 // 2. Cabeceras de seguridad y tipo de contenido
@@ -38,17 +50,17 @@ if ($q === '') {
     exit;
 }
 
-// Limitar longitud para evitar abuso de memoria o CPU
+// Limitar longitud
 $q = mb_substr($q, 0, 100, 'UTF-8');
 
-// Escapar caracteres comodín de SQL LIKE (\, %, _) para evitar extracción masiva con "%"
+// Escapar caracteres comodín de SQL LIKE (\, %, _)
 $escapedQ = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $q);
 $like = '%' . $escapedQ . '%';
 
 try {
     $pdo = DB::getConnection();
 
-    // Consulta segura excluyendo productos en Lista Negra (deleted_at IS NULL)
+    // Usar parámetros posicionales (?) para evitar el error HY093 en PDO
     $sql = "
         SELECT p.id, p.name, p.sku, p.price, p.min_quantity, p.cost_initial, p.active,
                c.name AS category_name, s.name AS subcategory_name,
@@ -58,21 +70,19 @@ try {
         LEFT JOIN subcategories s ON p.subcategory_id = s.id
         WHERE p.deleted_at IS NULL
           AND (
-              p.name LIKE :like ESCAPE '\\\\'
-              OR p.sku LIKE :like ESCAPE '\\\\'
-              OR c.name LIKE :like ESCAPE '\\\\'
-              OR s.name LIKE :like ESCAPE '\\\\'
+              p.name LIKE ? ESCAPE '\\\\'
+              OR p.sku LIKE ? ESCAPE '\\\\'
+              OR c.name LIKE ? ESCAPE '\\\\'
+              OR s.name LIKE ? ESCAPE '\\\\'
           )
         ORDER BY p.id DESC
         LIMIT 100
     ";
 
     $stmt = $pdo->prepare($sql);
-    $stmt->bindValue(':like', $like, PDO::PARAM_STR);
-    $stmt->execute();
+    $stmt->execute([$like, $like, $like, $like]);
     $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-    // Normalizar tipos de salida
     $out = array_map(function($r) {
         return [
             'id'               => (int)$r['id'],

@@ -22,7 +22,7 @@ if (session_status() === PHP_SESSION_NONE) {
 // Cabeceras de seguridad HTTP (permite iframes de YouTube en esta vista)
 header('X-Frame-Options: SAMEORIGIN');
 header('X-Content-Type-Options: nosniff');
-header('Referrer-Policy: same-origin');
+header('Referrer-Policy: strict-origin-when-cross-origin');
 header('Permissions-Policy: geolocation=(), microphone=(), camera=()');
 
 if (empty($_SESSION['csrf_token'])) {
