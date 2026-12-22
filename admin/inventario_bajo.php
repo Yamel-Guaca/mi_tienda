@@ -1,19 +1,15 @@
 <?php
 // admin/inventario_bajo.php
 
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
+ini_set('display_errors', 0);
+ini_set('display_startup_errors', 0);
 error_reporting(E_ALL);
-
-if (session_status() === PHP_SESSION_NONE) {
-    session_start();
-}
 
 require_once __DIR__ . '/../includes/auth_functions.php';
 require_once __DIR__ . '/../includes/db.php';
 
-// Permitir acceso a Administrador (1), Cajero (3) y Auxiliar (4)
-require_role([1, 3, 4]);
+// Validar sesión, timeout, asistencia automática y permiso granular del módulo 'inventario_bajo'
+require_module('inventario_bajo');
 
 $pdo = DB::getConnection();
 
@@ -38,7 +34,7 @@ if (empty($_SESSION['csrf_token'])) {
 }
 
 /*
-  1. VERIFICACIÓN EN BASE DE DATOS POR SUCURSAL:
+1. VERIFICACIÓN EN BASE DE DATOS POR SUCURSAL:
      Consultar si la sucursal actual ya tiene una solicitud o pedido de reposición activo/pendiente.
 */
 $solicitudActivaSucursal = false;
@@ -75,7 +71,7 @@ try {
 }
 
 /*
-  2. Cargar productos bajo mínimo solo si NO hay una solicitud activa en la sucursal
+2. Cargar productos bajo mínimo solo si NO hay una solicitud activa en la sucursal
 */
 $items = [];
 if (!$solicitudActivaSucursal && empty($_SESSION['solicitud_enviada'])) {

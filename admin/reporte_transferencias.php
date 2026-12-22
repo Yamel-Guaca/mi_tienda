@@ -7,8 +7,8 @@ error_reporting(E_ALL);
 require_once __DIR__ . '/../includes/auth_functions.php';
 require_once __DIR__ . '/../includes/db.php';
 
-// Administradores (1) y Cajeros (3) pueden revisar y validar las operaciones
-require_role([1, 3]);
+// Administradores (1) y Cajeros (3) pueden revisar y validar las operaciones y supervisores
+require_role([1, 2, 3]);
 
 if (session_status() === PHP_SESSION_NONE) {
     session_start();

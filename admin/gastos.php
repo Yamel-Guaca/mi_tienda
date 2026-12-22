@@ -1,35 +1,22 @@
 <?php
 // admin/gastos.php
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
+ini_set('display_errors', 0);
+ini_set('display_startup_errors', 0);
 error_reporting(E_ALL);
-
-if (session_status() === PHP_SESSION_NONE) {
-    session_start();
-}
 
 require_once __DIR__ . '/../includes/auth_functions.php';
 require_once __DIR__ . '/../includes/db.php';
 
+// Validar sesión, timeout, asistencia automática y permiso granular del módulo 'gastos'
+require_module('gastos');
+
 // Obtener conexión PDO estandarizada
 $pdo = DB::getConnection();
 
-// Verificar sesión de usuario
+// Datos del usuario en sesión
 $usuario = $_SESSION['user'] ?? null;
 $userId  = (int) ($usuario['id'] ?? $_SESSION['user_id'] ?? 0);
 $rol_id  = (int) ($usuario['role_id'] ?? $_SESSION['role_id'] ?? 0);
-
-if (!$userId || !$usuario) {
-    header("Location: login.php");
-    exit();
-}
-
-// Permitir solo Administrador (1) y Cajero (3)
-if ($rol_id !== 1 && $rol_id !== 3) {
-    http_response_code(403);
-    echo "No tienes permisos para ingresar gastos.";
-    exit();
-}
 
 // CSRF token
 if (empty($_SESSION['csrf_token'])) {
@@ -52,7 +39,7 @@ if (!$branch_for_insert) {
 
 // Guardar gasto
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'guardar') {
-    if (!isset($_POST['csrf_token']) || $_POST['csrf_token'] !== $_SESSION['csrf_token']) {
+    if (!isset($_POST['csrf_token']) || !hash_equals($_SESSION['csrf_token'], $_POST['csrf_token'])) {
         $errors[] = "Token de seguridad inválido.";
     } else {
         $valor = trim($_POST['valor'] ?? '');
@@ -120,8 +107,16 @@ $stmtHoy = $pdo->prepare("
 $stmtHoy->execute([':uid' => $userId, ':hoy' => $hoy]);
 $gastosHoy = $stmtHoy->fetchAll(PDO::FETCH_ASSOC);
 
+$rolesMap = [
+    1 => 'Administrador',
+    2 => 'Supervisor',
+    3 => 'Cajero',
+    4 => 'Bodega',
+    5 => 'Domiciliario',
+    6 => 'Contador'
+];
 $nombreUsuario = $usuario['name'] ?? $usuario['nombre'] ?? 'Usuario';
-$nombreRol     = $usuario['role_name'] ?? $usuario['rol_nombre'] ?? ($rol_id === 1 ? 'Administrador' : 'Cajero');
+$nombreRol     = $usuario['role_name'] ?? $usuario['rol_nombre'] ?? ($rolesMap[$rol_id] ?? 'Usuario');
 ?>
 <!DOCTYPE html>
 <html lang="es">
@@ -157,24 +152,24 @@ th{background:#f1f5f9;font-weight:600}
 <h3>Registro de Gastos Local</h3>
 
 <p class="small">
-<strong>Usuario:</strong> <?=htmlspecialchars($nombreUsuario)?> |
-<strong>Rol:</strong> <?=htmlspecialchars($nombreRol)?> |
+<strong>Usuario:</strong> <?=htmlspecialchars($nombreUsuario, ENT_QUOTES, 'UTF-8')?> |
+<strong>Rol:</strong> <?=htmlspecialchars($nombreRol, ENT_QUOTES, 'UTF-8')?> |
 <strong>Fecha:</strong> <?=date("d-m-Y")?> |
 <strong>Hora:</strong> <?=date("H:i:s")?>
 </p>
 
 <?php if (!empty($errors)): ?>
 <div class="errors">
-    <?php foreach($errors as $e) echo htmlspecialchars($e)."<br>"; ?>
+    <?php foreach($errors as $e) echo htmlspecialchars($e, ENT_QUOTES, 'UTF-8')."<br>"; ?>
 </div>
 <?php endif; ?>
 
 <?php if ($success): ?>
-<div class="success">Gasto guardado correctamente. ID: <?=htmlspecialchars((string)$gasto_id)?></div>
+<div class="success">Gasto guardado correctamente. ID: <?=htmlspecialchars((string)$gasto_id, ENT_QUOTES, 'UTF-8')?></div>
 <?php endif; ?>
 
 <form method="POST" id="formGuardar">
-  <input type="hidden" name="csrf_token" value="<?=htmlspecialchars($_SESSION['csrf_token'])?>">
+  <input type="hidden" name="csrf_token" value="<?=htmlspecialchars($_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8')?>">
   <input type="hidden" name="action" value="guardar">
 
   <div class="form-row">
@@ -208,7 +203,7 @@ th{background:#f1f5f9;font-weight:600}
         <?php foreach($gastosHoy as $g): 
             $label = sprintf("%s | %s | %s", $g['hora'], '$'.number_format((float)$g['valor'],2,',','.'), mb_substr($g['descripcion'],0,50));
         ?>
-          <option value="<?=htmlspecialchars((string)$g['id'])?>"><?=htmlspecialchars($label)?></option>
+          <option value="<?=htmlspecialchars((string)$g['id'], ENT_QUOTES, 'UTF-8')?>"><?=htmlspecialchars($label, ENT_QUOTES, 'UTF-8')?></option>
         <?php endforeach; ?>
       </select>
       <button id="btnReimprimir" class="btn btn-primary" type="button">Reimprimir Tirilla</button>
@@ -236,18 +231,18 @@ th{background:#f1f5f9;font-weight:600}
       <tbody>
         <?php foreach($gastosHoy as $g): ?>
           <tr style="<?=!empty($g['anulado']) ? 'opacity:0.6;background:#fef2f2;' : ''?>">
-            <td><?=htmlspecialchars($g['hora'])?></td>
+            <td><?=htmlspecialchars($g['hora'], ENT_QUOTES, 'UTF-8')?></td>
             <td><strong>$<?=number_format((float)$g['valor'],2,',','.')?></strong></td>
-            <td><?=htmlspecialchars($g['descripcion'])?></td>
-            <td><?=htmlspecialchars($g['referencia'] ?? '-')?></td>
-            <td><?=htmlspecialchars($g['branch_name'] ?? '')?></td>
+            <td><?=htmlspecialchars($g['descripcion'], ENT_QUOTES, 'UTF-8')?></td>
+            <td><?=htmlspecialchars($g['referencia'] ?? '-', ENT_QUOTES, 'UTF-8')?></td>
+            <td><?=htmlspecialchars($g['branch_name'] ?? '', ENT_QUOTES, 'UTF-8')?></td>
             <td>
               <a class="btn btn-primary" style="padding:4px 8px;font-size:12px;" href="invoice_print.php?gasto_id=<?=urlencode($g['id'])?>" target="_blank">Imprimir</a>
               <?php if (empty($g['anulado']) && $rol_id === 1): ?>
-                <form method="POST" style="display:inline" action="gastos_list.php" onsubmit="return confirm('¿Confirmar anulación del gasto ID <?=htmlspecialchars($g['id'])?>?');">
-                  <input type="hidden" name="csrf_token" value="<?=htmlspecialchars($_SESSION['csrf_token'])?>">
+                <form method="POST" style="display:inline" action="gastos_list.php" onsubmit="return confirm('¿Confirmar anulación del gasto ID <?=htmlspecialchars($g['id'], ENT_QUOTES, 'UTF-8')?>?');">
+                  <input type="hidden" name="csrf_token" value="<?=htmlspecialchars($_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8')?>">
                   <input type="hidden" name="action" value="anular">
-                  <input type="hidden" name="gasto_id" value="<?=htmlspecialchars($g['id'])?>">
+                  <input type="hidden" name="gasto_id" value="<?=htmlspecialchars($g['id'], ENT_QUOTES, 'UTF-8')?>">
                   <button type="submit" class="btn" style="background:#dc2626;color:#fff;padding:4px 8px;font-size:12px;">Anular</button>
                 </form>
               <?php endif; ?>
@@ -265,7 +260,7 @@ th{background:#f1f5f9;font-weight:600}
 <script>
 // Auto-impresión si se acaba de guardar un gasto exitosamente
 <?php if ($success && $gasto_id): ?>
-window.open('invoice_print.php?gasto_id=<?= $gasto_id ?>', '_blank', 'width=400,height=600');
+window.open('invoice_print.php?gasto_id=<?= (int)$gasto_id ?>', '_blank', 'width=400,height=600');
 <?php endif; ?>
 
 // Botón Reimprimir gasto seleccionado

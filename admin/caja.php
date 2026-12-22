@@ -12,7 +12,7 @@ if (session_status() === PHP_SESSION_NONE) {
 require_once __DIR__ . '/../includes/auth_functions.php';
 require_once __DIR__ . '/../includes/db.php';
 
-require_role([1, 3]);
+require_role([1, 2, 3]);
 
 $pdo = DB::getConnection();
 

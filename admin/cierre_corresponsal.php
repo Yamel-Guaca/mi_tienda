@@ -12,7 +12,7 @@ require_once __DIR__ . '/../includes/auth_functions.php';
 require_once __DIR__ . '/../includes/db.php';
 
 // Roles permitidos según admin/caja.php: Administrador (1) y Cajero (3)
-require_role([1, 3]);
+require_role([1, 2, 3]);
 $pdo = DB::getConnection();
 
 // Datos de sesión

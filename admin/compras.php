@@ -5,58 +5,42 @@
  * =====================================================================================
  */
 
-if (session_status() === PHP_SESSION_NONE) {
-    session_start();
-}
+require_once __DIR__ . '/../includes/auth_functions.php';
+require_once __DIR__ . '/../includes/db.php';
 
-require_once __DIR__ . '/../includes/db.php'; 
+// Validar sesión, timeout, asistencia automática y permiso granular del módulo 'compras'
+require_module('compras');
 
 // Capturar ID de usuario
-$user_id = $_SESSION['user_id'] ?? $_SESSION['id_usuario'] ?? $_SESSION['id'] ?? $_SESSION['user']['id'] ?? 0;
+$user_id = (int)($_SESSION['user']['id'] ?? $_SESSION['user_id'] ?? 0);
 
 // Capturar Sucursal desde la Sesión
-$user_branch_id =$_SESSION['branch_id'] ?? $_SESSION['user']['branch_id'] ?? $_SESSION['id_sucursal'] ?? 0;
+$user_branch_id = (int)($_SESSION['branch_id'] ?? $_SESSION['user']['branch_id'] ?? 0);
 
 // Capturar Rol
-$user_role = $_SESSION['user_role'] ?? $_SESSION['rol'] ?? $_SESSION['role'] ?? $_SESSION['tipo'] ?? $_SESSION['user']['role_id'] ?? '';$role_id   = $_SESSION['role_id'] ?? $_SESSION['id_rol'] ?? $_SESSION['rol_id'] ?? $_SESSION['user']['role_id'] ?? 0;
-
-if (!$user_id) {
-    header('Location: /mi_tienda/login.php');
-    exit;
-}
+$role_id = (int)($_SESSION['user']['role_id'] ?? $_SESSION['role_id'] ?? 0);
 
 $pdo = DB::getConnection();
 
-// Evaluación flexible de Administrador
-$is_admin = (
-    strtolower((string)$user_role) === 'admin' || 
-    strtolower((string)$user_role) === 'administrador' || 
-    intval($role_id) === 1
-);
+// Evaluación de Administrador (puede elegir cualquier sucursal al ingresar compras)
+$is_admin = ($user_id === 1 || $role_id === 1);
 
-if (!$is_admin) {
-    $stmt =$pdo->prepare("SELECT COUNT(*) FROM user_permissions WHERE user_id = ? AND permission_key = 'compras'");
-    $stmt->execute([$user_id]);
-    if ($stmt->fetchColumn() == 0) {
-        die("Acceso denegado. No tienes permiso para gestionar compras.");
-    }
-}
-
-$message = '';$print_purchase_id = null;
+$message = '';
+$print_purchase_id = null;
 
 // PROCESAR GUARDADO DE COMPRA
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_purchase'])) {
-    $branch_id     = intval($_POST['branch_id'] ?? 0);
-    
+    $branch_id = intval($_POST['branch_id'] ?? 0);
+
     // Si no es admin y tiene sucursal asignada en sesión, forzar la sucursal de sesión por seguridad
-    if (!$is_admin &&$user_branch_id > 0) {
-        $branch_id =$user_branch_id;
+    if (!$is_admin && $user_branch_id > 0) {
+        $branch_id = $user_branch_id;
     }
 
     $provider      = trim($_POST['provider_name'] ?? '');
     $invoice_no    = trim($_POST['invoice_number'] ?? '');
-    $purchase_date =$_POST['purchase_date'] ?? date('Y-m-d');
-    $items_json    =$_POST['items_json'] ?? '[]';
+    $purchase_date = $_POST['purchase_date'] ?? date('Y-m-d');
+    $items_json    = $_POST['items_json'] ?? '[]';
     $items         = json_decode($items_json, true);
 
     if ($branch_id > 0 && !empty($provider) && !empty($invoice_no) && is_array($items) && count($items) > 0) {
@@ -64,54 +48,60 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_purchase'])) {
             $pdo->beginTransaction();
 
             $total_paid = 0;
-            foreach ($items as$it) {
+            foreach ($items as $it) {
                 $total_paid += floatval($it['line_total']);
             }
 
             // 1. Insertar Factura de Compra
-            $stmt =$pdo->prepare("INSERT INTO purchases (branch_id, user_id, provider_name, invoice_number, purchase_date, total_amount) VALUES (?, ?, ?, ?, ?, ?)");
-            $stmt->execute([$branch_id,$user_id, $provider,$invoice_no, $purchase_date,$total_paid]);
-            $purchase_id =$pdo->lastInsertId();
+            $stmt = $pdo->prepare("INSERT INTO purchases (branch_id, user_id, provider_name, invoice_number, purchase_date, total_amount) VALUES (?, ?, ?, ?, ?, ?)");
+            $stmt->execute([$branch_id, $user_id, $provider, $invoice_no, $purchase_date, $total_paid]);
+            $purchase_id = $pdo->lastInsertId();
 
             // 2. Preparar consultas para detalles, inventario y movimientos
-            $stmtItem =$pdo->prepare("INSERT INTO purchase_items (purchase_id, product_id, qty_purchased, packaging_qty, total_units, unit_cost, iva_percent, is_gift, line_total) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
-            
-            $stmtStock =$pdo->prepare("INSERT INTO inventory (product_id, branch_id, quantity) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)");
+            $stmtItem = $pdo->prepare("INSERT INTO purchase_items (purchase_id, product_id, qty_purchased, packaging_qty, total_units, unit_cost, iva_percent, is_gift, line_total) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
 
-            $stmtMovement =$pdo->prepare("INSERT INTO inventory_movements (product_id, branch_id, user_id, type, quantity, note) VALUES (?, ?, ?, 'entrada', ?, ?)");
+            $stmtStock = $pdo->prepare("INSERT INTO inventory (product_id, branch_id, quantity) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)");
 
-            foreach ($items as$it) {
-                $p_id        = intval($it['product_id']);
-                $qty         = max(1, intval($it['qty']));
-                $pack_qty    = max(1, intval($it['packaging_qty']));
-                
+            $stmtMovement = $pdo->prepare("INSERT INTO inventory_movements (product_id, branch_id, user_id, type, quantity, note) VALUES (?, ?, ?, 'entrada', ?, ?)");
+
+            foreach ($items as $it) {
+                $p_id     = intval($it['product_id']);
+                $qty      = max(1, intval($it['qty']));
+                $pack_qty = max(1, intval($it['packaging_qty']));
+
                 // Consultar factores del producto real desde la BD por seguridad
-                $stmtP =$pdo->prepare("SELECT has_inner_units, inner_unit_qty FROM products WHERE id = ?");
+                $stmtP = $pdo->prepare("SELECT has_inner_units, inner_unit_qty FROM products WHERE id = ?");
                 $stmtP->execute([$p_id]);
-                $productData =$stmtP->fetch(PDO::FETCH_ASSOC);
+                $productData = $stmtP->fetch(PDO::FETCH_ASSOC);
 
-                $hasInner = !empty($productData['has_inner_units']);$innerQty = $hasInner ? max(1, intval($productData['inner_unit_qty'] ?? 1)) : 1;
+                $hasInner = !empty($productData['has_inner_units']);
+                $innerQty = $hasInner ? max(1, intval($productData['inner_unit_qty'] ?? 1)) : 1;
 
                 // Total de unidades físicas mínimas agregadas al inventario
-                $total_stock_units =$qty * $pack_qty * $innerQty;
+                $total_stock_units = $qty * $pack_qty * $innerQty;
 
-                $is_gift   = !empty($it['is_gift']) ? 1 : 0;
-                $unit_cost =$is_gift ? 0 : floatval($it['unit_cost']);$iva       = floatval($it['iva']);$line_total = $is_gift ? 0 : floatval($it['line_total']);
+                $is_gift    = !empty($it['is_gift']) ? 1 : 0;
+                $unit_cost  = $is_gift ? 0 : floatval($it['unit_cost']);
+                $iva        = floatval($it['iva']);
+                $line_total = $is_gift ? 0 : floatval($it['line_total']);
 
                 // Insertar ítem de compra
-                $stmtItem->execute([$purchase_id, $p_id,$qty, $pack_qty,$total_stock_units, $unit_cost,$iva, $is_gift,$line_total]);
-                
+                $stmtItem->execute([$purchase_id, $p_id, $qty, $pack_qty, $total_stock_units, $unit_cost, $iva, $is_gift, $line_total]);
+
                 // Actualizar inventario por unidades mínimas
-                $stmtStock->execute([$p_id, $branch_id,$total_stock_units]);
+                $stmtStock->execute([$p_id, $branch_id, $total_stock_units]);
 
                 // Registrar movimiento en el kardex
-                $note = 'Entrada por Compra Factura N° ' . $invoice_no . ' (' . $provider . ')';$stmtMovement->execute([$p_id,$branch_id, $user_id,$total_stock_units, $note]);
+                $note = 'Entrada por Compra Factura N° ' . $invoice_no . ' (' . $provider . ')';
+                $stmtMovement->execute([$p_id, $branch_id, $user_id, $total_stock_units, $note]);
             }
 
-            $pdo->commit();$message = "Factura de compra registrada exitosamente.";
-            $print_purchase_id =$purchase_id;
+            $pdo->commit();
+            $message = "Factura de compra registrada exitosamente.";
+            $print_purchase_id = $purchase_id;
         } catch (Exception $e) {
-            if ($pdo->inTransaction()) {$pdo->rollBack();
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
             }
             $message = "Error al guardar la compra: " . $e->getMessage();
         }
@@ -121,13 +111,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_purchase'])) {
 }
 
 // Cargar sucursales activas
-$branches =$pdo->query("SELECT id, name FROM branches WHERE active = 1 ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
+$branches = $pdo->query("SELECT id, name FROM branches WHERE active = 1 ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
 
 // Obtener el nombre de la sucursal del usuario
 $user_branch_name = '';
-foreach ($branches as$b) {
-    if ($b['id'] ==$user_branch_id) {
-        $user_branch_name =$b['name'];
+foreach ($branches as $b) {
+    if ((int)$b['id'] === $user_branch_id) {
+        $user_branch_name = $b['name'];
         break;
     }
 }
@@ -172,7 +162,7 @@ foreach ($branches as$b) {
     <h2>Ingreso de Factura de Compra</h2>
 
     <?php if ($message): ?>
-        <div class="alert"><?= htmlspecialchars($message) ?></div>
+        <div class="alert"><?= htmlspecialchars($message, ENT_QUOTES, 'UTF-8') ?></div>
     <?php endif; ?>
 
     <form id="purchaseForm" method="POST">
@@ -182,17 +172,17 @@ foreach ($branches as$b) {
         <div class="form-row">
             <div class="form-group">
                 <label>Sucursal de Destino *</label>
-                <?php if (!$is_admin &&$user_branch_id > 0): ?>
+                <?php if (!$is_admin && $user_branch_id > 0): ?>
                     <!-- Si NO es Admin: Fijar la sucursal del usuario sin opción a cambiar -->
                     <input type="hidden" name="branch_id" value="<?= $user_branch_id ?>">
-                    <input type="text" value="<?= htmlspecialchars($user_branch_name ?: 'Sucursal Actual') ?>" readonly style="background:#e2e8f0; cursor:not-allowed; font-weight:bold;">
+                    <input type="text" value="<?= htmlspecialchars($user_branch_name ?: 'Sucursal Actual', ENT_QUOTES, 'UTF-8') ?>" readonly style="background:#e2e8f0; cursor:not-allowed; font-weight:bold;">
                 <?php else: ?>
                     <!-- Si SÍ es Admin: Permitir elegir sucursal, seleccionando por defecto la suya -->
                     <select name="branch_id" required>
                         <option value="">Seleccione Sucursal</option>
-                        <?php foreach ($branches as$b): ?>
-                            <option value="<?= $b['id'] ?>" <?= ($b['id'] ==$user_branch_id) ? 'selected' : '' ?>>
-                                <?= htmlspecialchars($b['name']) ?>
+                        <?php foreach ($branches as $b): ?>
+                            <option value="<?= (int)$b['id'] ?>" <?= ((int)$b['id'] === $user_branch_id) ? 'selected' : '' ?>>
+                                <?= htmlspecialchars($b['name'], ENT_QUOTES, 'UTF-8') ?>
                             </option>
                         <?php endforeach; ?>
                     </select>
@@ -320,7 +310,7 @@ function selectProduct(p) {
     document.getElementById('sel_pack_qty').value = p.packaging_qty || 1;
     document.getElementById('sel_unit_cost').value = p.cost_initial || 0;
     document.getElementById('sel_iva').value = p.iva_percent || 0;
-    
+
     const hasInner = p.has_inner_units == '1' || p.has_inner_units === true;
     const innerQty = hasInner ? (parseInt(p.inner_unit_qty, 10) || 1) : 1;
     document.getElementById('sel_inner_unit_qty').value = innerQty;
@@ -353,7 +343,7 @@ function addItemToTable() {
     const qty = parseInt(document.getElementById('sel_qty').value) || 1;
     const packQty = parseInt(document.getElementById('sel_pack_qty').value) || 1;
     const innerQty = parseInt(document.getElementById('sel_inner_unit_qty').value) || 1;
-    
+
     const isGift = document.getElementById('sel_is_gift').checked;
     const unitCost = isGift ? 0 : (parseFloat(document.getElementById('sel_unit_cost').value) || 0);
     const iva = isGift ? 0 : (parseFloat(document.getElementById('sel_iva').value) || 0);
@@ -435,7 +425,7 @@ function escapeHtml(s) {
 }
 
 <?php if ($print_purchase_id): ?>
-window.open('/mi_tienda/admin/invoice_print.php?purchase_id=<?= $print_purchase_id ?>', '_blank', 'width=400,height=600');
+window.open('/mi_tienda/admin/invoice_print.php?purchase_id=<?= (int)$print_purchase_id ?>', '_blank', 'width=400,height=600');
 <?php endif; ?>
 </script>
 
