@@ -1,48 +1,152 @@
 <?php
-// wompi_webhook.php - Recibe confirmaciones reales de Wompi
-require_once __DIR__ . '/includes/db.php';
+// public/wompi_webhook.php - Webhook oficial de Wompi con validación SHA256 e inventario
+declare(strict_types=1);
 
-// Leer el JSON que envía Wompi
-$input = file_get_contents('php://input');
-$event = json_decode($input, true);
+require_once __DIR__ . '/../includes/db.php';
+$wompiCfg = require __DIR__ . '/../includes/wompi_config.php';
 
-// Verificar que sea un evento válido de transacción
-if (!$event || !isset($event['event']) || $event['event'] !== 'transaction.updated') {
+$rawInput = file_get_contents('php://input');
+$event    = json_decode((string)$rawInput, true);
+
+if (!$event || ($event['event'] ?? '') !== 'transaction.updated') {
     http_response_code(400);
-    echo "Evento no válido";
+    echo 'Evento no válido';
     exit;
 }
 
-$transaction = $event['data']['transaction'] ?? null;
+// =========================================================================
+// 1. VALIDACIÓN DE FIRMA CRIPTOGRÁFICA (SHA256) DE WOMPI
+// =========================================================================
+$eventsSecret = trim((string)($wompiCfg['events_secret'] ?? ''));
+$checksumSent = (string)($_SERVER['HTTP_X_EVENT_CHECKSUM'] ?? ($event['signature']['checksum'] ?? ''));
+$properties   = $event['signature']['properties'] ?? [];
+$timestamp    = (string)($event['timestamp'] ?? '');
 
-if ($transaction) {
-    $status = $transaction['status']; // APPROVED, DECLINED, VOIDED, etc.
-    $reference = $transaction['reference'] ?? ''; // Referencia enviada a Wompi
-    $wompiId = $transaction['id'] ?? '';
+if ($eventsSecret !== '' && !empty($properties) && $checksumSent !== '') {
+    $concatValues = '';
+    foreach ($properties as $propPath) {
+        $parts = explode('.', (string)$propPath);
+        $val   = $event['data'] ?? [];
+        foreach ($parts as $part) {
+            $val = $val[$part] ?? '';
+        }
+        $concatValues .= (string)$val;
+    }
+    $concatValues .= $timestamp . $eventsSecret;
+    $expectedChecksum = hash('sha256', $concatValues);
 
-    // Extraer el número de orden (ejemplo: si la descripción o nombre traía Pedido #123)
-    // O si usas la referencia interna
-    try {
-        $pdo = DB::getConnection();
+    if (!hash_equals($expectedChecksum, $checksumSent)) {
+        error_log('Wompi webhook: firma inválida detectada.');
+        http_response_code(401);
+        echo 'Firma no autorizada';
+        exit;
+    }
+}
 
-        if ($status === 'APPROVED') {
-            // Actualizar la orden a PAGADO de forma 100% segura
-            $stmt = $pdo->prepare("
+$transaction   = $event['data']['transaction'] ?? null;
+if (!$transaction) {
+    http_response_code(400);
+    echo 'Transacción vacía';
+    exit;
+}
+
+$status        = (string)($transaction['status'] ?? '');
+$wompiTxId     = (string)($transaction['id'] ?? '');
+$paymentLinkId = (string)($transaction['payment_link_id'] ?? '');
+$reference     = (string)($transaction['reference'] ?? '');
+
+try {
+    $pdo = DB::getConnection();
+    $pdo->beginTransaction();
+
+    // Buscar la orden por payment_link_id (principal) o por ID numérico en reference
+    $order = null;
+    if ($paymentLinkId !== '') {
+        $stmtFind = $pdo->prepare("SELECT * FROM orders WHERE wompi_link_id = ? LIMIT 1 FOR UPDATE");
+        $stmtFind->execute([$paymentLinkId]);
+        $order = $stmtFind->fetch(PDO::FETCH_ASSOC);
+    }
+
+    if (!$order && $reference !== '') {
+        if (preg_match('/(\d+)/', $reference, $m)) {
+            $stmtFindRef = $pdo->prepare("SELECT * FROM orders WHERE id = ? LIMIT 1 FOR UPDATE");
+            $stmtFindRef->execute([(int)$m[1]]);
+            $order = $stmtFindRef->fetch(PDO::FETCH_ASSOC);
+        }
+    }
+
+    if (!$order) {
+        $pdo->rollBack();
+        error_log("Wompi webhook: orden no encontrada (link={$paymentLinkId}, ref={$reference})");
+        http_response_code(200); // Responder 200 para evitar reintentos infinitos de Wompi
+        echo 'Orden no localizada';
+        exit;
+    }
+
+    $orderId  = (int)$order['id'];
+    $branchId = (int)($order['branch_id'] ?? 1);
+
+    if ($status === 'APPROVED') {
+        // Idempotencia: solo descontar inventario si aún no estaba marcada como pagada
+        if (($order['status'] ?? '') !== 'pagado') {
+            $stmtUpd = $pdo->prepare("
                 UPDATE orders 
                 SET status = 'pagado', payment_reference = ? 
-                WHERE id = ? OR wompi_transaction_id = ?
+                WHERE id = ?
             ");
-            // Si guardas la referencia de Wompi
-            $stmt->execute([$wompiId, intval($reference), $wompiId]);
-        } else if (in_array($status, ['DECLINED', 'VOIDED', 'ERROR'])) {
-            $stmt = $pdo->prepare("UPDATE orders SET status = 'rechazado' WHERE id = ?");
-            $stmt->execute([intval($reference)]);
-        }
+            $stmtUpd->execute([$wompiTxId, $orderId]);
 
-        http_response_code(200);
-        echo "OK";
-    } catch (Exception $e) {
-        http_response_code(500);
-        echo "Error en base de datos";
+            // Descontar unidades vendidas del inventario de la sucursal de despacho
+            $stmtItems = $pdo->prepare("SELECT product_id, quantity FROM order_items WHERE order_id = ?");
+            $stmtItems->execute([$orderId]);
+            $orderItems = $stmtItems->fetchAll(PDO::FETCH_ASSOC);
+
+            $stmtDecBranch = $pdo->prepare("
+                UPDATE inventory 
+                SET quantity = GREATEST(0, quantity - ?) 
+                WHERE product_id = ? AND branch_id = ?
+            ");
+            $stmtCheckBranch = $pdo->prepare("SELECT quantity FROM inventory WHERE product_id = ? AND branch_id = ? LIMIT 1");
+            $stmtDecAny = $pdo->prepare("
+                UPDATE inventory 
+                SET quantity = GREATEST(0, quantity - ?) 
+                WHERE product_id = ? AND quantity > 0 
+                ORDER BY quantity DESC LIMIT 1
+            ");
+
+            foreach ($orderItems as $oi) {
+                $prodId = (int)$oi['product_id'];
+                $qty    = (float)$oi['quantity'];
+
+                $stmtCheckBranch->execute([$prodId, $branchId]);
+                $branchQty = $stmtCheckBranch->fetchColumn();
+
+                if ($branchQty !== false && (float)$branchQty >= $qty) {
+                    $stmtDecBranch->execute([$qty, $prodId, $branchId]);
+                } else {
+                    $stmtDecAny->execute([$qty, $prodId]);
+                }
+            }
+        }
+    } elseif (in_array($status, ['DECLINED', 'VOIDED', 'ERROR'], true)) {
+        if (($order['status'] ?? '') === 'pendiente') {
+            $stmtRej = $pdo->prepare("
+                UPDATE orders 
+                SET status = 'rechazado', payment_reference = ? 
+                WHERE id = ?
+            ");
+            $stmtRej->execute([$wompiTxId, $orderId]);
+        }
     }
+
+    $pdo->commit();
+    http_response_code(200);
+    echo 'OK';
+} catch (Throwable $e) {
+    if (isset($pdo) && $pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
+    error_log('Wompi webhook error: ' . $e->getMessage());
+    http_response_code(500);
+    echo 'Error interno';
 }

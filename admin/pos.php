@@ -7,11 +7,8 @@ error_reporting(E_ALL);
 require_once __DIR__ . '/../includes/auth_functions.php';
 require_once __DIR__ . '/../includes/db.php';
 
-require_role([1, 3]);
-
-if (session_status() === PHP_SESSION_NONE) {
-    session_start();
-}
+// Permitir acceso a todos los roles internos (Admin, Supervisor, Cajero, Auxiliar, Repartidor, Contador)
+require_role([1, 2, 3, 4, 5, 6]);
 
 // Cabeceras de seguridad HTTP
 header('X-Frame-Options: SAMEORIGIN');
@@ -49,9 +46,133 @@ try {
 }
 $notDeletedSql = $hasDeletedAt ? " AND p.deleted_at IS NULL " : "";
 
-// --- ENDPOINTS AJAX: BÚSQUEDA Y CREACIÓN RÁPIDA DE CLIENTES + VERIFICACIÓN DE PAGO VIRTUAL ---
+// --- ENDPOINTS AJAX: CLIENTES, TRANSFERENCIAS VIRTUALES Y TURNO DE APOYO ---
 if (isset($_GET['action'])) {
     if (ob_get_length()) ob_clean();
+
+    // ENDPOINT: REGISTRO RÁPIDO DE ENTRADA / SALIDA DE CAJERO DE APOYO SIN CERRAR LA SESIÓN PRINCIPAL
+    if ($_GET['action'] === 'support_attendance' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+        header('Content-Type: application/json; charset=utf-8');
+        try {
+            $headerToken = $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '';
+            $input = json_decode(file_get_contents('php://input'), true);
+            if (!is_array($input)) $input = [];
+
+            $bodyToken = $input['csrf_token'] ?? '';
+            if (!verifyPosCsrf($headerToken ?: $bodyToken)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'error' => 'Token de seguridad inválido. Recargue la página.']);
+                exit;
+            }
+
+            $supportUserId = (int)($input['support_user_id'] ?? 0);
+            $password      = (string)($input['password'] ?? '');
+            $eventType     = ($input['event_type'] ?? 'entrada') === 'salida' ? 'salida' : 'entrada';
+
+            if ($supportUserId <= 0 || $password === '') {
+                echo json_encode(['success' => false, 'error' => 'Selecciona tu usuario y digita tu contraseña.']);
+                exit;
+            }
+
+            if ($supportUserId === $userId) {
+                echo json_encode(['success' => false, 'error' => 'Ya tienes la sesión principal abierta en este equipo.']);
+                exit;
+            }
+
+            $stmtSup = $pdo->prepare("
+                SELECT id, name, email, password_hash, role_id, branch_id
+                FROM users
+                WHERE id = ? AND active = 1
+                LIMIT 1
+            ");
+            $stmtSup->execute([$supportUserId]);
+            $supUser = $stmtSup->fetch(PDO::FETCH_ASSOC);
+
+            if (!$supUser || !password_verify($password, $supUser['password_hash'])) {
+                echo json_encode(['success' => false, 'error' => 'Contraseña incorrecta. Verifica tus datos.']);
+                exit;
+            }
+
+            $supRoleId = (int)$supUser['role_id'];
+            if ($supRoleId < 2 || $supRoleId > 6) {
+                echo json_encode(['success' => false, 'error' => 'Este perfil no requiere marcación operativa de turno.']);
+                exit;
+            }
+
+            date_default_timezone_set('America/Bogota');
+            $today = date('Y-m-d');
+            $now   = date('Y-m-d H:i:s');
+            $horaCorta = date('h:i A');
+
+            // Registrar o actualizar marca en user_attendance_logs
+            $stmtLog = $pdo->prepare("
+                INSERT INTO user_attendance_logs (user_id, branch_id, work_date, first_login_at, last_seen_at, credited)
+                VALUES (?, ?, ?, ?, ?, 0)
+                ON DUPLICATE KEY UPDATE
+                    last_seen_at = VALUES(last_seen_at),
+                    branch_id = VALUES(branch_id)
+            ");
+            $stmtLog->execute([$supportUserId, $currentBranchId, $today, $now, $now]);
+
+            // Consultar tiempo acumulado hoy para acreditar Medio Día (4h+) o Día Completo (7h+)
+            $stmtCheck = $pdo->prepare("
+                SELECT id, first_login_at, last_seen_at, credited,
+                       TIMESTAMPDIFF(SECOND, first_login_at, last_seen_at) AS elapsed
+                FROM user_attendance_logs
+                WHERE user_id = ? AND work_date = ?
+                LIMIT 1
+            ");
+            $stmtCheck->execute([$supportUserId, $today]);
+            $logRow = $stmtCheck->fetch(PDO::FETCH_ASSOC);
+
+            $elapsed  = (int)($logRow['elapsed'] ?? 0);
+            $credited = (int)($logRow['credited'] ?? 0);
+            $halfDaySeconds = 4 * 3600;
+            $fullDaySeconds = 7 * 3600;
+            $creditText = 'Horas acumuladas: ' . round($elapsed / 3600, 1) . 'h';
+
+            if ($elapsed >= $fullDaySeconds && $credited < 2) {
+                $note = "Apoyo en turno (7h+ jornada completa · Sede: {$currentBranchName})";
+                if ($credited === 0) {
+                    $pdo->prepare("
+                        INSERT IGNORE INTO work_days (user_id, branch_id, work_date, day_type, notes, is_paid, created_by)
+                        VALUES (?, ?, ?, 'completo', ?, 0, ?)
+                    ")->execute([$supportUserId, $currentBranchId, $today, $note, $userId]);
+                } else {
+                    $pdo->prepare("
+                        UPDATE work_days
+                        SET day_type = 'completo', branch_id = ?, notes = ?
+                        WHERE user_id = ? AND work_date = ? AND is_paid = 0
+                    ")->execute([$currentBranchId, $note, $supportUserId, $today]);
+                }
+                $pdo->prepare("UPDATE user_attendance_logs SET credited = 2 WHERE id = ?")
+                    ->execute([(int)$logRow['id']]);
+                $creditText = '✅ Se acreditó DÍA COMPLETO (1.0)';
+            } elseif ($elapsed >= $halfDaySeconds && $credited === 0) {
+                $note = "Apoyo en turno (4h+ medio turno · Sede: {$currentBranchName})";
+                $pdo->prepare("
+                    INSERT IGNORE INTO work_days (user_id, branch_id, work_date, day_type, notes, is_paid, created_by)
+                    VALUES (?, ?, ?, 'medio', ?, 0, ?)
+                ")->execute([$supportUserId, $currentBranchId, $today, $note, $userId]);
+                $pdo->prepare("UPDATE user_attendance_logs SET credited = 1 WHERE id = ?")
+                    ->execute([(int)$logRow['id']]);
+                $creditText = '✅ Se acreditó MEDIO DÍA (0.5)';
+            }
+
+            $msg = ($eventType === 'entrada')
+                ? "🟢 Entrada de apoyo registrada para {$supUser['name']} a las {$horaCorta} en {$currentBranchName}. Recuerda marcar tu salida al terminar."
+                : "🔴 Salida de apoyo registrada para {$supUser['name']} a las {$horaCorta}. {$creditText}.";
+
+            echo json_encode([
+                'success' => true,
+                'message' => $msg
+            ], JSON_UNESCAPED_UNICODE);
+        } catch (Throwable $e) {
+            error_log('POS support_attendance error: ' . $e->getMessage());
+            echo json_encode(['success' => false, 'error' => 'Error interno al registrar el turno de apoyo.']);
+        }
+        exit;
+    }
 
     if ($_GET['action'] === 'search_customer') {
         header('Content-Type: application/json; charset=utf-8');
@@ -59,7 +180,6 @@ if (isset($_GET['action'])) {
             $q = trim((string)($_GET['q'] ?? ''));
             $q = mb_substr($q, 0, 80, 'UTF-8');
 
-            // Exigir mínimo 2 caracteres para evitar volcado masivo de clientes
             if (mb_strlen($q, 'UTF-8') < 2) {
                 echo json_encode([]);
                 exit;
@@ -163,7 +283,6 @@ if (isset($_GET['action'])) {
                 }
             }
 
-            // Margen de tolerancia (+$5.000) para permitir picos/redondeos
             $maxAllowed = $expectedAmount + 5000;
 
             $ignoreSql = '';
@@ -199,7 +318,7 @@ if (isset($_GET['action'])) {
         exit;
     }
 
-    // ENDPOINT 2: LISTAR TRANSFERENCIAS PENDIENTES NO MAYORES A 1 HORA (SELECCIÓN MANUAL TRAS 180s)
+    // ENDPOINT 2: LISTAR TRANSFERENCIAS PENDIENTES NO MAYORES A 1 HORA
     if ($_GET['action'] === 'list_pending_transfers') {
         header('Content-Type: application/json; charset=utf-8');
         try {
@@ -251,6 +370,21 @@ if (isset($_GET['action'])) {
     }
 }
 
+// Cargar lista de compañeros operativos activos para el botón "Apoyo en Turno"
+$supportUsersList = [];
+try {
+    $stmtSupList = $pdo->prepare("
+        SELECT id, name, email
+        FROM users
+        WHERE active = 1 AND role_id BETWEEN 2 AND 6 AND id != ?
+        ORDER BY name ASC
+    ");
+    $stmtSupList->execute([$userId]);
+    $supportUsersList = $stmtSupList->fetchAll(PDO::FETCH_ASSOC);
+} catch (Throwable $e) {
+    $supportUsersList = [];
+}
+
 /* ============================================================
    FUNCIONES DE INVENTARIO / PRESENTACIONES
 ============================================================ */
@@ -277,7 +411,6 @@ function posPresentationName(string $level, string $fallback = 'unidad'): string
     return $fallback ?: 'unidad';
 }
 
-/* Detectar compatibilidad con product_prices.unit_level */
 $hasPriceUnitLevel = false;
 try {
     $columnCheck = $pdo->query("SHOW COLUMNS FROM product_prices LIKE 'unit_level'");
@@ -286,9 +419,6 @@ try {
     $hasPriceUnitLevel = false;
 }
 
-/* ============================================================
-   OBTENER PRESENTACIÓN AUTORITATIVA DESDE MYSQL (BLOQUEANDO LISTA NEGRA)
-============================================================ */
 function getSalePresentation(PDO $pdo, int $productId, ?int $tierId, bool $hasPriceUnitLevel, string $notDeletedSql): array {
     $stmt = $pdo->prepare("
         SELECT id, name, sku, price_unit, packaging_type, packaging_qty,
@@ -359,7 +489,7 @@ function getSalePresentation(PDO $pdo, int $productId, ?int $tierId, bool $hasPr
 }
 
 /* ============================================================
-   PROCESAR VENTA POST (CON CSRF, CLIENTE, MÚLTIPLES TRANSFERENCIAS Y PICOS OPCIÓN A)
+   PROCESAR VENTA POST
 ============================================================ */
 $action = $_GET['action'] ?? null;
 $saleError = '';
@@ -382,7 +512,6 @@ if ($action === 'sell' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($virtRec > 0) $paymentsList[] = ['method' => 'virtual', 'amount' => $virtRec];
         }
 
-        // Datos del Cliente saneados
         $customerId  = !empty($_POST['customer_id']) ? max(1, (int)$_POST['customer_id']) : null;
         $custName    = mb_substr(trim((string)($_POST['customer_name'] ?? 'Consumidor Final')), 0, 150, 'UTF-8') ?: 'Consumidor Final';
         $custDocType = mb_substr(trim((string)($_POST['customer_doc_type'] ?? 'CC')), 0, 10, 'UTF-8') ?: 'CC';
@@ -483,7 +612,6 @@ if ($action === 'sell' && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 if ($validItems === 0) throw new RuntimeException('No existen productos válidos en el carrito.');
                 if ($total <= 0) throw new RuntimeException('El total de la venta no es válido.');
 
-                // VALIDACIÓN Y REGISTRO DE PAGOS DIVERSOS (MÚLTIPLES PAGOS VIRTUALES + OPCIÓN A PICOS)
                 $totalCovered = 0.0;
                 $claimedTransferIds = [];
 
@@ -505,7 +633,6 @@ if ($action === 'sell' && $_SERVER['REQUEST_METHOD'] === 'POST') {
                             throw new RuntimeException('Falta el identificador de transferencia bancaria o está duplicado.');
                         }
 
-                        // Validar vigencia no mayor a 1 hora y estado disponible
                         $stmtCheck = $pdo->prepare("
                             SELECT amount, sender_name, transfer_time
                             FROM bank_transfers
@@ -523,14 +650,12 @@ if ($action === 'sell' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
                         $realBankAmount = (float)$btRow['amount'];
 
-                        // Verificamos que el monto aplicado a la venta + el vuelto físico entregado coincida con el SMS real
                         if (abs(($amt + $cChg) - $realBankAmount) > 1) {
                             throw new RuntimeException("El monto de la transferencia #{$btId} no coincide con el registro bancario.");
                         }
 
                         $claimedTransferIds[] = $btId;
 
-                        // Referencia auditable en payments
                         $refText = "BT#{$btId}" . ($isManualSelect ? " [Manual]" : "") . " - {$btRow['sender_name']} ({$btRow['transfer_time']})";
                         if ($cChg > 0) {
                             $refText .= " | Vuelto efectivo: $" . number_format($cChg, 0, ',', '.');
@@ -544,11 +669,11 @@ if ($action === 'sell' && $_SERVER['REQUEST_METHOD'] === 'POST') {
                         ");
                         $stmt->execute([
                             $orderId,
-                            $amt,            // Valor aplicado a la factura
-                            $methodClean,    // 'Pago Virtual'
-                            $refText,        // Trazabilidad bancaria + vuelto
-                            $realBankAmount, // Valor real ingresado al banco
-                            $cChg,           // Vuelto entregado en efectivo desde gaveta
+                            $amt,
+                            $methodClean,
+                            $refText,
+                            $realBankAmount,
+                            $cChg,
                             $userId
                         ]);
                     } elseif ($methodLower === 'efectivo') {
@@ -574,7 +699,6 @@ if ($action === 'sell' && $_SERVER['REQUEST_METHOD'] === 'POST') {
                     throw new RuntimeException('Pago insuficiente. Total: $' . number_format($total, 2, ',', '.') . ' / Pagado: $' . number_format($totalCovered, 2, ',', '.'));
                 }
 
-                // MARCAR TODAS LAS TRANSFERENCIAS BANCARIAS USADAS EN ESTA FACTURA
                 if (!empty($claimedTransferIds)) {
                     $stmtMark = $pdo->prepare("
                         UPDATE bank_transfers
@@ -594,7 +718,6 @@ if ($action === 'sell' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $pdo->commit();
 
-                // REDIRECCIÓN Y LIMPIEZA DEL TICKET COMPLETADO
                 echo '<script>
                 try{
                     let t = JSON.parse(localStorage.getItem("pos_tickets") || "null");
@@ -907,13 +1030,13 @@ header{display:flex;justify-content:space-between;align-items:center;background:
 .transfer-card .btn-remove-bt:hover{background:#b91c1c}
 .overpay-cash-note{background:#fefce8;border:1px solid #fde047;color:#854d0e;padding:7px 10px;border-radius:6px;font-size:12px;font-weight:bold;margin-top:8px;display:none}
 
-/* MODALES CLIENTE */
-.modal-overlay{position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(0,0,0,0.5);z-index:2000;display:flex;align-items:center;justify-content:center}
-.modal-box{background:#fff;padding:20px;border-radius:8px;width:400px;max-width:90vw;box-shadow:0 10px 25px rgba(0,0,0,0.2);font-family:Arial,sans-serif}
-.modal-box h3{margin-top:0;margin-bottom:12px;font-size:18px;color:#0f172a}
+/* MODALES CLIENTE Y APOYO */
+.modal-overlay{position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(0,0,0,0.55);z-index:2000;display:flex;align-items:center;justify-content:center}
+.modal-box{background:#fff;padding:20px;border-radius:10px;width:420px;max-width:92vw;box-shadow:0 10px 25px rgba(0,0,0,0.25);font-family:Arial,sans-serif;color:#1e293b}
+.modal-box h3{margin-top:0;margin-bottom:10px;font-size:18px;color:#0f172a}
 .form-group{margin-bottom:10px}
 .form-group label{display:block;font-size:12px;font-weight:bold;margin-bottom:4px;color:#475569}
-.form-group input, .form-group select{width:100%;padding:8px;box-sizing:border-box;border:1px solid #cbd5e1;border-radius:4px;font-size:14px}
+.form-group input, .form-group select{width:100%;padding:9px;box-sizing:border-box;border:1px solid #cbd5e1;border-radius:6px;font-size:14px}
 .cust-search-item{padding:8px;border-bottom:1px solid #e2e8f0;cursor:pointer;font-size:13px}
 .cust-search-item:hover{background:#f1f5f9}
 
@@ -931,7 +1054,9 @@ Sucursal: <strong><?=htmlspecialchars($currentBranchName,ENT_QUOTES,'UTF-8')?></
 <a href="/mi_tienda/admin/invoices_list.php">Facturas</a>
 <a href="#">Traslado de Mercancía</a>
 <a href="/mi_tienda/admin/cierre_corresponsal.php">Cierre Corresponsal</a>
-<a href="/mi_tienda/admin/dashboard.php">Administrador</a>
+<?php if ((int)($_SESSION['user']['role_id'] ?? 0) === 1): ?>
+    <a href="/mi_tienda/admin/dashboard.php">Administrador</a>
+<?php endif; ?>
 <a href="/mi_tienda/admin/inventario_bajo.php">Inventario Bajo</a>
 <a href="/mi_tienda/admin/gastos.php">Gastos Local</a>
 <a href="/mi_tienda/admin/compras.php">🛒 Ir a Compras</a>
@@ -941,11 +1066,20 @@ Sucursal: <strong><?=htmlspecialchars($currentBranchName,ENT_QUOTES,'UTF-8')?></
         📖 Manual de Usuario
     </div>
 </a>
+<a href="/mi_tienda/admin/dias_laborados.php" style="text-decoration: none;">
+    <div style="display: inline-flex; align-items: center; gap: 8px; background-color: #059669; color: #ffffff; padding: 10px 18px; border-radius: 6px; font-weight: 600; cursor: pointer;">
+        🗓️ Días Laborados
+    </div>
+</a>
+<button type="button" onclick="openSupportModal()" style="display: inline-flex; align-items: center; gap: 8px; background-color: #7c3aed; color: #ffffff; padding: 10px 18px; border-radius: 6px; font-weight: 700; border: none; cursor: pointer; font-size: 14px;">
+    🤝 Apoyo en Turno
+</button>
+
 </div>
 
 </div>
 <div class="header-right">
-    <a href="/mi_tienda/admin/logout.php" style="background-color: #dc2626 !important; color: #ffffff !important; padding: 10px 16px !important; border-radius: 6px !important; font-weight: bold !important; text-decoration: none !important; display: inline-flex !important; align-items: center !important; gap: 6px !important; border: 1px solid #b91c1c !important; font-size: 14px !important;">
+    <a href="/mi_tienda/admin/login.php?logout=1" style="background-color: #dc2626 !important; color: #ffffff !important; padding: 10px 16px !important; border-radius: 6px !important; font-weight: bold !important; text-decoration: none !important; display: inline-flex !important; align-items: center !important; gap: 6px !important; border: 1px solid #b91c1c !important; font-size: 14px !important;">
         🚪 Cerrar sesión
     </a>
 </div>
@@ -1153,17 +1287,57 @@ Stock: <?=$available?> <?=htmlspecialchars($p['unit_label']??'unidad',ENT_QUOTES
 <button id="cp-confirm" class="btn primary" disabled type="button">Confirmar Venta (Enter ↵)</button>
 </div>
 
-<!-- Aviso automático cuando hay pico/excedente en transferencia a devolver en efectivo -->
 <div id="cp-overpay-note" class="overpay-cash-note"></div>
-
-<!-- Lista acumulativa de transferencias detectadas -->
 <div id="cp-transfers-list" class="transfers-detected-list"></div>
-
 <div id="cp-error" class="error"></div>
 </div>
 </div>
 
 </div>
+</div>
+</div>
+
+<!-- MODAL REGISTRO DE TURNO DE APOYO (2DO CAJERO EN EL MISMO LOCAL) -->
+<div class="modal-overlay" id="support-turn-modal" style="display:none">
+<div class="modal-box">
+    <h3>🤝 Registrar Turno de Apoyo</h3>
+    <p style="font-size:13px;color:#475569;margin-top:0;line-height:1.4;">
+        Sucursal: <strong><?= htmlspecialchars($currentBranchName, ENT_QUOTES, 'UTF-8') ?></strong><br>
+        Marca tu entrada al llegar a apoyar y tu salida al terminar sin cerrar la caja principal.
+    </p>
+    <form id="support-turn-form" onsubmit="submitSupportAttendance(event)">
+        <div class="form-group">
+            <label for="sup-event-type">Tipo de Marcación:</label>
+            <select id="sup-event-type" required>
+                <option value="entrada">🟢 Marcar ENTRADA de Apoyo</option>
+                <option value="salida">🔴 Marcar SALIDA de Apoyo (Calcula horas/día)</option>
+            </select>
+        </div>
+
+        <div class="form-group">
+            <label for="sup-user-id">Cajero / Auxiliar de Apoyo:</label>
+            <select id="sup-user-id" required>
+                <option value="">-- Selecciona tu nombre --</option>
+                <?php foreach ($supportUsersList as $su): ?>
+                    <option value="<?= (int)$su['id'] ?>">
+                        <?= htmlspecialchars($su['name'] . ' (' . $su['email'] . ')', ENT_QUOTES, 'UTF-8') ?>
+                    </option>
+                <?php endforeach; ?>
+            </select>
+        </div>
+
+        <div class="form-group">
+            <label for="sup-password">Tu Contraseña:</label>
+            <input type="password" id="sup-password" required placeholder="Digita tu contraseña personal" autocomplete="current-password">
+        </div>
+
+        <div id="sup-feedback" style="display:none;padding:10px;border-radius:6px;font-size:13px;font-weight:bold;margin-bottom:10px;"></div>
+
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
+            <button type="button" class="btn btn-danger" onclick="closeSupportModal()">Cerrar</button>
+            <button type="submit" id="btn-sup-submit" class="btn" style="background:#7c3aed;color:#fff;font-weight:bold;">Registrar Marcación</button>
+        </div>
+    </form>
 </div>
 </div>
 
@@ -1248,6 +1422,83 @@ function goToCategories(){location.href="pos.php?mode=tactil";}
 function goToCategory(id){location.href="pos.php?mode=tactil&cat="+id;}
 function goToSubcategory(cat,sub){location.href="pos.php?mode=tactil&cat="+cat+"&sub="+sub;}
 function escapeHtml(s){const d=document.createElement('div');d.textContent=String(s??'');return d.innerHTML;}
+
+/* ============================================================
+   MODAL TURNO DE APOYO (2DO CAJERO EN EL MISMO LOCAL)
+============================================================ */
+function openSupportModal() {
+    const modal = document.getElementById('support-turn-modal');
+    const fb = document.getElementById('sup-feedback');
+    const form = document.getElementById('support-turn-form');
+    if (form) form.reset();
+    if (fb) {
+        fb.style.display = 'none';
+        fb.textContent = '';
+    }
+    if (modal) modal.style.display = 'flex';
+    document.getElementById('sup-user-id')?.focus();
+}
+
+function closeSupportModal() {
+    const modal = document.getElementById('support-turn-modal');
+    if (modal) modal.style.display = 'none';
+    document.getElementById('global-search')?.focus();
+}
+
+function submitSupportAttendance(e) {
+    e.preventDefault();
+    const eventType = document.getElementById('sup-event-type').value;
+    const supportUserId = document.getElementById('sup-user-id').value;
+    const password = document.getElementById('sup-password').value;
+    const fb = document.getElementById('sup-feedback');
+    const btn = document.getElementById('btn-sup-submit');
+
+    if (!supportUserId || !password) return;
+
+    btn.disabled = true;
+    btn.textContent = 'Verificando...';
+
+    fetch('pos.php?action=support_attendance', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'X-CSRF-Token': POS_CSRF_TOKEN
+        },
+        body: JSON.stringify({
+            csrf_token: POS_CSRF_TOKEN,
+            event_type: eventType,
+            support_user_id: Number(supportUserId),
+            password: password
+        })
+    })
+    .then(r => r.json())
+    .then(data => {
+        btn.disabled = false;
+        btn.textContent = 'Registrar Marcación';
+        fb.style.display = 'block';
+
+        if (data.success) {
+            fb.style.background = '#dcfce7';
+            fb.style.color = '#166534';
+            fb.style.border = '1px solid #86efac';
+            fb.textContent = data.message;
+            document.getElementById('sup-password').value = '';
+        } else {
+            fb.style.background = '#fee2e2';
+            fb.style.color = '#991b1b';
+            fb.style.border = '1px solid #fca5a5';
+            fb.textContent = data.error || 'No se pudo registrar.';
+        }
+    })
+    .catch(() => {
+        btn.disabled = false;
+        btn.textContent = 'Registrar Marcación';
+        fb.style.display = 'block';
+        fb.style.background = '#fee2e2';
+        fb.style.color = '#991b1b';
+        fb.textContent = 'Error de conexión con el servidor.';
+    });
+}
 
 const defaultCustomer = { id: 1, name: 'Consumidor Final', doc_type: 'CC', doc_num: '222222222222', phone: '', email: '', address: '' };
 
@@ -1431,8 +1682,12 @@ function loadPendingTransfersManual() {
     const excludeParam = alreadyPicked.length > 0 ? `&exclude_ids=${alreadyPicked.join(',')}` : '';
 
     fetch(`pos.php?action=list_pending_transfers${excludeParam}`)
-        .then(r => r.json())
+        .then(r => {
+            if (r.redirected) { window.location.href = r.url; return null; }
+            return r.json();
+        })
         .then(data => {
+            if (!data) return;
             const rows = (data && Array.isArray(data.transfers)) ? data.transfers : [];
             if (rows.length === 0) {
                 listEl.innerHTML = '<div style="font-size:12px;color:#64748b;padding:6px;">No hay transferencias disponibles en la última hora.</div>';
@@ -1595,8 +1850,17 @@ function startVirtualPaymentListener(keepState = false) {
         const ignoreParam = allExcluded.length > 0 ? `&ignore_ids=${allExcluded.join(',')}` : '';
 
         fetch(`pos.php?action=check_virtual_payment&amount=${amountToVerify}${ignoreParam}`)
-            .then(r => r.json())
+            .then(r => {
+                if (r.redirected) {
+                    stopVirtualPaymentListener();
+                    stopManualUnlockCountdown();
+                    window.location.href = r.url;
+                    return null;
+                }
+                return r.json();
+            })
             .then(data => {
+                if (!data) return;
                 if (data.found && data.transfer) {
                     const newId = Number(data.transfer.id);
                     if (detectedTransfers.some(t => Number(t.id) === newId)) return;
@@ -1894,9 +2158,13 @@ function searchCustomers(query) {
     }
 
     fetch('pos.php?action=search_customer&q=' + encodeURIComponent(trimmed))
-        .then(r => r.json())
+        .then(r => {
+            if (r.redirected) { window.location.href = r.url; return null; }
+            return r.json();
+        })
         .then(data => {
-            if (!data || !data.length) { res.innerHTML = '<div style="padding:10px;color:#777">No se encontraron clientes.</div>'; return; }
+            if (!data) return;
+            if (!data.length) { res.innerHTML = '<div style="padding:10px;color:#777">No se encontraron clientes.</div>'; return; }
             res.innerHTML = '';
             data.forEach(c => {
                 const item = document.createElement('div');
@@ -1958,6 +2226,10 @@ function saveNewCustomer(e) {
         body: JSON.stringify(data)
     })
     .then(async response => {
+        if (response.redirected) {
+            window.location.href = response.url;
+            return null;
+        }
         const rawText = await response.text();
         try {
             return JSON.parse(rawText);
@@ -1966,6 +2238,7 @@ function saveNewCustomer(e) {
         }
     })
     .then(res => {
+        if (!res) return;
         if (res.success) {
             selectCustomer(res.customer);
             closeNewCustModal();
@@ -2276,7 +2549,6 @@ function updatePayTotals() {
     const totalCovered = totalNonCash + cashReceived;
     const pendingAmount = Math.max(0, totalOrder - totalCovered);
 
-    // Opción A: Si la transferencia virtual tiene un excedente (pico), se devuelve en efectivo desde caja
     const virtualOverpay = Math.max(0, virtualSum - Math.max(0, totalOrder - customPaymentsSum));
     const cashChange = (cashReceived > pendingForCash) ? (cashReceived - pendingForCash) : 0;
     const totalChangeToGive = cashChange + virtualOverpay;
@@ -2368,7 +2640,6 @@ function updatePayTotals() {
         const paymentsList = [];
         let remainingToCover = totalOrder;
 
-        // 1. Registrar pagos personalizados (Datafono, Bonos, etc.)
         document.querySelectorAll('.pay-amount-input').forEach(inp => {
             const m = inp.getAttribute('data-method') || '';
             if (m !== 'efectivo' && m !== 'Pago Virtual') {
@@ -2381,7 +2652,6 @@ function updatePayTotals() {
             }
         });
 
-        // 2. Registrar cada transferencia virtual acumulada (Opción A: si sobra un pico, va a change_given)
         detectedTransfers.forEach((t) => {
             const rawAmt = Number(t.amount) || 0;
             if (rawAmt <= 0) return;
@@ -2411,7 +2681,6 @@ function updatePayTotals() {
             }
         });
 
-        // 3. Registrar efectivo si aún quedaba saldo pendiente
         const cashVal = parseVal(document.getElementById('pay-input-efectivo')?.value || 0);
         if (cashVal > 0 || remainingToCover > 0) {
             if (cashVal + 0.01 < remainingToCover) {
@@ -2509,8 +2778,16 @@ document.addEventListener('keydown', e => {
     const overlay = document.getElementById('modal-overlay');
     const modalQty = overlay && overlay.style.display === 'flex';
 
+    const supportModal = document.getElementById('support-turn-modal');
+    const isSupportOpen = supportModal && supportModal.style.display === 'flex';
+
     const cashPanel = document.getElementById('cash-panel');
     const isCashPanelOpen = cashPanel && cashPanel.style.display !== 'none';
+
+    if (isSupportOpen && e.key === 'Escape') {
+        closeSupportModal();
+        return;
+    }
 
     if (isCashPanelOpen && (e.key === 'Enter' || e.key === 'Intro')) {
         const confirmBtn = document.getElementById('cp-confirm');
@@ -2524,7 +2801,7 @@ document.addEventListener('keydown', e => {
     if(e.key === 'Escape' && modalQty) { closeQtyModal(); return; }
     if(e.key === 'Enter' && modalQty) { e.preventDefault(); confirmQty(); return; }
 
-    if(!modalQty && !isCashPanelOpen){
+    if(!modalQty && !isCashPanelOpen && !isSupportOpen){
         if(e.key === 'F1'){
             e.preventDefault();
             document.getElementById('global-search')?.focus();

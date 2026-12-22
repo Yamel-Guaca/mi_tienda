@@ -614,8 +614,204 @@ ALTER TABLE product_prices
 
 ...........todo hasta aqui cargado........versio 1.4
 
+(Con la estructura de tus tablas roles y users, todo encaja perfectamente con la lógica de tu sistema:
+
+Distribución de permisos según tus role_id
+Roles Gestores (role_id 1 = Administrador, 2 = Supervisor):
+
+Pueden registrar días laborados para cualquier empleado operativo de la sucursal (o de todas las sucursales si es Administrador General).
+
+Ven los checkboxes para seleccionar uno o varios días pendientes y marcarlos como Pagados con un clic.
+
+Pueden revertir un pago si lo marcaron por error o eliminar un registro equivocado.
+
+Roles Operativos (role_id 3 = Cajero, 4 = Auxiliar, 5 = Repartidor, 6 = Contador):
+
+Ven únicamente sus propios días laborados: arriba sus días Pendientes de pago (con el conteo total) y abajo una pestaña/sección con su Historial de días ya pagados (mostrando la fecha en que se pagó cada uno).
+
+Rol 7 (Cliente): Bloqueado (sin acceso a este módulo).
+
+1. Script SQL (Ejecutar en phpMyAdmin)
+Nota: En tu tabla users, el cotejamiento es utf8mb4_unicode_ci y id es int(11), así que la tabla work_days debe usar exactamente el mismo tipo y cotejamiento para que las llaves foráneas funcionen sin errores:)
 
 
+
+CREATE TABLE `work_days` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `user_id` int(11) NOT NULL,
+  `branch_id` int(11) NOT NULL DEFAULT 1,
+  `work_date` date NOT NULL,
+  `day_type` enum('completo','medio') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'completo',
+  `notes` varchar(180) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `is_paid` tinyint(1) NOT NULL DEFAULT 0,
+  `paid_at` datetime DEFAULT NULL,
+  `paid_by` int(11) DEFAULT NULL,
+  `created_by` int(11) DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_user_work_date` (`user_id`, `work_date`),
+  KEY `idx_user_paid` (`user_id`, `is_paid`),
+  KEY `idx_branch` (`branch_id`),
+  CONSTRAINT `fk_work_days_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_work_days_paid_by` FOREIGN KEY (`paid_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+
+
+
+---
+
+CREATE TABLE `user_attendance_logs` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `user_id` int(11) NOT NULL,
+  `branch_id` int(11) NOT NULL DEFAULT 1,
+  `work_date` date NOT NULL,
+  `first_login_at` datetime NOT NULL,
+  `last_seen_at` datetime NOT NULL,
+  `credited` tinyint(1) NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_att_user_date` (`user_id`, `work_date`),
+  CONSTRAINT `fk_att_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+--
+
+
+
+2. SQL para ordenar y clasificar tus sedes en 10 segundos
+Ejecuta estas dos consultas en phpMyAdmin sobre tu base de datos. No borran ningún dato ni rompen facturas anteriores; solo agregan el tipo de operación (branch_type) y ocultan la sucursal prueba:
+
+-- 1. Agregar columna para diferenciar Punto de Venta vs. Bodega/Despachos
+ALTER TABLE `branches`
+ADD COLUMN `branch_type` ENUM('pos', 'bodega', 'admin') NOT NULL DEFAULT 'pos' AFTER `name`;
+
+-- 2. Clasificar tus sedes actuales según su operación real
+UPDATE `branches` SET `branch_type` = 'pos'    WHERE `id` IN (1, 2); -- Danubio y Veredita
+UPDATE `branches` SET `branch_type` = 'bodega' WHERE `id` IN (9, 10); -- Sucursal Virtual y Producto Base
+
+-- 3. Desactivar la sucursal de prueba (id = 8) para que no salga en los listados
+UPDATE `branches` SET `active` = 0 WHERE `id` = 8;
+
+
+-----
+
+2. ¿Cómo funciona la jerarquía de autoridad?
+Super-Administrador (user_id === 1): Eres intocable. Siempre tienes acceso total a todas las pantallas, nadie puede quitarte permisos y eres el único que puede entrar a admin/permisos.php para encender o apagar módulos a otros usuarios (incluso a otros usuarios con role_id = 1).
+
+
+CREATE TABLE IF NOT EXISTS `user_module_permissions` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `user_id` INT NOT NULL,
+  `module_key` VARCHAR(80) NOT NULL,
+  `allowed` TINYINT(1) NOT NULL DEFAULT 1,
+  `updated_by` INT DEFAULT NULL,
+  `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY `uniq_user_module` (`user_id`, `module_key`),
+  CONSTRAINT `fk_ump_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+
+
+-------
+
+
+primeto este 
+
+-- 1. Copiar los permisos viejos a la nueva tabla (si la tabla vieja tenía registros)
+INSERT IGNORE INTO `user_module_permissions` (`user_id`, `module_key`, `allowed`, `updated_by`)
+SELECT `user_id`, `permission_key`, 1, 1
+FROM `user_permissions`;
+
+
+-------
+
+Sí, totalmente. La forma más limpia y segura de hacerlo es crear una tabla de configuración attendance_settings en MySQL junto con una pantalla exclusiva en /mi_tienda/admin/configuracion_turnos.php donde tú (como Administrador Principal id = 1) puedas cambiar en segundos:
+
+Las horas exigidas para Medio Turno (por ejemplo, cambiar de 4.0 horas a 6.0 horas los días en que hay 2 horas de almuerzo).
+
+Las horas exigidas para Turno Completo (por ejemplo, cambiar entre 7.0, 8.0 o 9.0 horas según la jornada del día).
+
+Incluso definir reglas distintas por día de la semana (por ejemplo: Lunes a Sábado con 2h de almuerzo = 6h medio turno / 9h completo, y Domingos o festivos de corrido = 4h medio turno / 7h completo) más un modo de ajuste inmediato para "Hoy".
+
+
+
+CREATE TABLE IF NOT EXISTS `attendance_settings` (
+  `id` INT PRIMARY KEY DEFAULT 1,
+  `half_day_hours` DECIMAL(4,2) NOT NULL DEFAULT 4.00,
+  `full_day_hours` DECIMAL(4,2) NOT NULL DEFAULT 7.00,
+  `override_date` DATE DEFAULT NULL,
+  `override_half_hours` DECIMAL(4,2) DEFAULT NULL,
+  `override_full_hours` DECIMAL(4,2) DEFAULT NULL,
+  `override_reason` VARCHAR(150) DEFAULT NULL,
+  `updated_by` INT DEFAULT NULL,
+  `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT IGNORE INTO `attendance_settings` (`id`, `half_day_hours`, `full_day_hours`)
+VALUES (1, 4.00, 7.00);
+
+
+-------
+
+
+
+1. ¿Una sola contabilidad o separada para los 2 locales?
+La respuesta más práctica y exacta para tu negocio es un modelo híbrido: separado por operación, unido por caja/consolidado.
+
+¿Dónde deben ir SEPARADAS?
+
+Ventas e Ingresos (orders): Cada local vende lo suyo. Así sabes si un local está dando ganancias reales o si está dando pérdidas (como se ve en la fila "Perdidas Local Veredita").
+
+Gastos Locales (gastos con tipo = 'local'): El arriendo, servicios públicos, papelería y pagos de empleados de un local se le restan únicamente a ese local.
+
+Utilidad del Sistema (reportes_ganancias): Para saber el margen real de cada sede.
+
+¿Dónde deben ir UNIDAS (Consolidadas)?
+
+Compras de Mercancía (purchases): Muchas veces se hace una sola factura grande de proveedor (ej. Darnel o bolsas) que luego se reparte entre los 2 locales.
+
+Gastos Compartidos / Administrativos (gastos con tipo = 'administrativo' y branch_id IS NULL): Justo como el caso que tienes en tu tabla: "Tecnomecánica y SOAT carro Nissan - gasto compartido con el otro local", o pagos de tarjeta de crédito y cámara de comercio. En tu sistema, al dejar Sucursal Afectada en "-- Oficina Central / Gasto Global --", el reporte los separa de los gastos de un solo local y los descuenta en la vista consolidada (o en proporción).
+
+Corresponsal / Bemovil / Recaudos Bancarios: Son cuentas únicas que consolidan el flujo de efectivo del negocio.
+
+Cómo quedó resuelto en el código de abajo para que no tengas que cambiar nada:
+El reporte tiene un selector arriba: "Todas las Sucursales (Consolidado)" o Local 1 / Local 2. Así puedes sacar la contabilidad individual de cada sede y la contabilidad total unida en un solo clic.
+
+2. SQL necesario (una sola tabla pequeña para guardar Bemovil y Recaudo Bancolombia)
+Como pediste que Bemovil y Recaudo Bancolombia se pongan manuales (y que queden guardados por mes para que no se borren al recargar), ejecuta esta única consulta en phpMyAdmin:
+
+SQL
+
+CREATE TABLE IF NOT EXISTS `monthly_manual_adjustments` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `month_year` VARCHAR(7) NOT NULL, -- Formato: YYYY-MM
+    `branch_id` INT NOT NULL DEFAULT 0, -- 0 = Consolidado / Global
+    `bemovil` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+    `recaudo_bancolombia` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+    `updated_by` INT NULL,
+    `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY `uniq_month_branch` (`month_year`, `branch_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+
+3. Código completo: admin/reporte_mensual_integral.php
+Este archivo recrea exactamente tu hoja de Excel jalando los datos reales de:
+
+orders → Columna Ventas (diaria y total).
+
+gastos → Columnas Gastos Local + Observaciones (diaria, incluye gastos administrativos/compartidos).
+
+purchases → Columna Total Compras + Proveedor/Factura.
+
+order_items + products → Promedio / Utilidad Sistema (usando exactamente la misma fórmula de costo congelado + IVA de tu reportes_ganancias.php).
+
+corresponsal_closures → Recaudo Corresponsal (tu tabla de cierre_corresponsal.php).
+
+monthly_manual_adjustments → Campos manuales editables para Bemovil y Recaudo Bancolombia, calculando en tiempo real la Utilidad Final (justo el cuadro verde de abajo: Utilidad Sistema + Bemovil + Recaudo Corresponsal + Recaudo Bancolombia - Gastos).
+
+
+
+-------------
 
 
 
