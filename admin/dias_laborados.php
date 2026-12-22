@@ -228,7 +228,7 @@ if ($canManage) {
     $filterUserId = $currentUserId;
 }
 
-// Consulta de días PENDIENTES (is_paid = 0)
+// Consulta de días PENDIENTES (is_paid = 0) + hora de ingreso / última actividad
 $wherePending = ["w.is_paid = 0"];
 $paramsPending = [];
 
@@ -248,10 +248,13 @@ if (!$canManage) {
 }
 
 $sqlPending = "
-    SELECT w.*, u.name AS user_name, r.name AS role_name
+    SELECT w.*, u.name AS user_name, r.name AS role_name,
+           a.first_login_at, a.last_seen_at
     FROM work_days w
     INNER JOIN users u ON w.user_id = u.id
     INNER JOIN roles r ON u.role_id = r.id
+    LEFT JOIN user_attendance_logs a
+           ON a.user_id = w.user_id AND a.work_date = w.work_date
     WHERE " . implode(' AND ', $wherePending) . "
     ORDER BY w.work_date ASC, u.name ASC
 ";
@@ -264,7 +267,7 @@ foreach ($pendingDays as $pd) {
     $totalPendingUnits += ($pd['day_type'] === 'medio') ? 0.5 : 1.0;
 }
 
-// Consulta de historial de días YA PAGADOS (is_paid = 1, últimos 60 registros)
+// Consulta de historial de días YA PAGADOS (is_paid = 1, últimos 60 registros) + hora de ingreso / última actividad
 $wherePaid = ["w.is_paid = 1"];
 $paramsPaid = [];
 
@@ -284,11 +287,14 @@ if (!$canManage) {
 }
 
 $sqlPaid = "
-    SELECT w.*, u.name AS user_name, r.name AS role_name, payer.name AS paid_by_name
+    SELECT w.*, u.name AS user_name, r.name AS role_name, payer.name AS paid_by_name,
+           a.first_login_at, a.last_seen_at
     FROM work_days w
     INNER JOIN users u ON w.user_id = u.id
     INNER JOIN roles r ON u.role_id = r.id
     LEFT JOIN users payer ON w.paid_by = payer.id
+    LEFT JOIN user_attendance_logs a
+           ON a.user_id = w.user_id AND a.work_date = w.work_date
     WHERE " . implode(' AND ', $wherePaid) . "
     ORDER BY w.paid_at DESC, w.work_date DESC
     LIMIT 60
@@ -342,6 +348,8 @@ tr.row-selected{background:#ecfdf5}
 .badge-full{background:#dbeafe;color:#1e40af}
 .badge-half{background:#fef3c7;color:#92400e}
 .badge-paid{background:#d1fae5;color:#065f46}
+.time-meta{font-size:12px;color:#334155;line-height:1.4;white-space:nowrap}
+.time-meta small{color:#64748b}
 .history-section{margin-top:32px;padding-top:18px;border-top:2px dashed #e2e8f0}
 .chk-big{width:18px;height:18px;cursor:pointer}
 </style>
@@ -467,6 +475,7 @@ tr.row-selected{background:#ecfdf5}
                 <?php endif; ?>
                 <th>Fecha</th>
                 <th>Día</th>
+                <th>Ingreso / Últ. actividad</th>
                 <th>Jornada</th>
                 <th>Observación</th>
                 <?php if ($canManage): ?>
@@ -477,7 +486,7 @@ tr.row-selected{background:#ecfdf5}
         <tbody>
             <?php if (empty($pendingDays)): ?>
                 <tr>
-                    <td colspan="<?= $canManage ? 7 : 4 ?>" style="text-align:center;padding:20px;color:#64748b;">
+                    <td colspan="<?= $canManage ? 8 : 5 ?>" style="text-align:center;padding:20px;color:#64748b;">
                         🎉 No hay días pendientes de pago en este momento.
                     </td>
                 </tr>
@@ -498,6 +507,16 @@ tr.row-selected{background:#ecfdf5}
                     <?php endif; ?>
                     <td><strong><?= date('d/m/Y', $ts) ?></strong></td>
                     <td><?= $nombreDia ?></td>
+                    <td class="time-meta">
+                        <?php if (!empty($d['first_login_at'])): ?>
+                            <div><strong><?= date('g:i A', strtotime($d['first_login_at'])) ?></strong></div>
+                            <?php if (!empty($d['last_seen_at'])): ?>
+                                <small>Últ: <?= date('g:i A', strtotime($d['last_seen_at'])) ?></small>
+                            <?php endif; ?>
+                        <?php else: ?>
+                            —
+                        <?php endif; ?>
+                    </td>
                     <td>
                         <?php if ($d['day_type'] === 'medio'): ?>
                             <span class="badge badge-half">Medio día (0.5)</span>
@@ -551,6 +570,7 @@ tr.row-selected{background:#ecfdf5}
                         <th>Empleado</th>
                     <?php endif; ?>
                     <th>Fecha laborada</th>
+                    <th>Ingreso / Últ. actividad</th>
                     <th>Jornada</th>
                     <th>Estado</th>
                     <th>Fecha de pago</th>
@@ -563,7 +583,7 @@ tr.row-selected{background:#ecfdf5}
             <tbody>
                 <?php if (empty($paidDays)): ?>
                     <tr>
-                        <td colspan="<?= $canManage ? 7 : 4 ?>" style="text-align:center;padding:16px;color:#64748b;">
+                        <td colspan="<?= $canManage ? 8 : 5 ?>" style="text-align:center;padding:16px;color:#64748b;">
                             Aún no hay días marcados como pagados.
                         </td>
                     </tr>
@@ -574,6 +594,16 @@ tr.row-selected{background:#ecfdf5}
                             <td><?= htmlspecialchars($pd['user_name'], ENT_QUOTES, 'UTF-8') ?></td>
                         <?php endif; ?>
                         <td><?= date('d/m/Y', strtotime($pd['work_date'])) ?></td>
+                        <td class="time-meta">
+                            <?php if (!empty($pd['first_login_at'])): ?>
+                                <div><strong><?= date('g:i A', strtotime($pd['first_login_at'])) ?></strong></div>
+                                <?php if (!empty($pd['last_seen_at'])): ?>
+                                    <small>Últ: <?= date('g:i A', strtotime($pd['last_seen_at'])) ?></small>
+                                <?php endif; ?>
+                            <?php else: ?>
+                                —
+                            <?php endif; ?>
+                        </td>
                         <td><?= $pd['day_type'] === 'medio' ? 'Medio día (0.5)' : 'Día completo (1.0)' ?></td>
                         <td><span class="badge badge-paid">Pagado</span></td>
                         <td><?= !empty($pd['paid_at']) ? date('d/m/Y H:i', strtotime($pd['paid_at'])) : '—' ?></td>
