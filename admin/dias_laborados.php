@@ -304,6 +304,41 @@ $stmtPaid->execute($paramsPaid);
 $paidDays = $stmtPaid->fetchAll(PDO::FETCH_ASSOC);
 
 $diasSemana = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
+
+// Consulta de asistencia en tiempo real de HOY (desde user_attendance_logs)
+$todayDate = date('Y-m-d');
+$whereToday = ["a.work_date = ?"];
+$paramsToday = [$todayDate];
+
+if (!$canManage) {
+    $whereToday[] = "a.user_id = ?";
+    $paramsToday[] = $currentUserId;
+} elseif ($filterUserId > 0) {
+    $whereToday[] = "a.user_id = ?";
+    $paramsToday[] = $filterUserId;
+    if ($currentRoleId === 2) {
+        $whereToday[] = "a.branch_id = ?";
+        $paramsToday[] = $currentBranchId;
+    }
+} elseif ($currentRoleId === 2) {
+    $whereToday[] = "a.branch_id = ?";
+    $paramsToday[] = $currentBranchId;
+}
+
+$sqlTodayLogs = "
+    SELECT a.work_date, a.first_login_at, a.last_seen_at, a.credited,
+           TIMESTAMPDIFF(MINUTE, a.first_login_at, a.last_seen_at) AS minutes_elapsed,
+           u.name AS user_name, r.name AS role_name, b.name AS branch_name
+    FROM user_attendance_logs a
+    INNER JOIN users u ON a.user_id = u.id
+    INNER JOIN roles r ON u.role_id = r.id
+    LEFT JOIN branches b ON a.branch_id = b.id
+    WHERE " . implode(' AND ', $whereToday) . "
+    ORDER BY a.first_login_at ASC
+";
+$stmtToday = $pdo->prepare($sqlTodayLogs);
+$stmtToday->execute($paramsToday);
+$todayLogs = $stmtToday->fetchAll(PDO::FETCH_ASSOC);
 ?>
 <!doctype html>
 <html lang="es">
@@ -445,6 +480,60 @@ tr.row-selected{background:#ecfdf5}
         <?php endif; ?>
     </form>
     <?php endif; ?>
+
+    <!-- ASISTENCIA DE HOY EN TIEMPO REAL -->
+    <div class="panel-box" style="background:#eff6ff;border-color:#bfdbfe;">
+        <h3 style="margin:0 0 8px 0;font-size:16px;color:#1e3a8a;">🕒 Conexiones de Hoy (<?= date('d/m/Y') ?>)</h3>
+        <table>
+            <thead>
+                <tr>
+                    <?php if ($canManage): ?><th>Empleado</th><?php endif; ?>
+                    <th>Sucursal</th>
+                    <th>Hora de ingreso</th>
+                    <th>Última actividad</th>
+                    <th>Tiempo conectado</th>
+                    <th>Estado</th>
+                </tr>
+            </thead>
+            <tbody>
+                <?php if (empty($todayLogs)): ?>
+                    <tr>
+                        <td colspan="<?= $canManage ? 6 : 5 ?>" style="text-align:center;color:#64748b;padding:12px;">
+                            Nadie se ha conectado hoy todavía (roles 2 al 6).
+                        </td>
+                    </tr>
+                <?php else: ?>
+                    <?php foreach ($todayLogs as $tl):
+                        $mins = max(0, (int)$tl['minutes_elapsed']);
+                        $hrs  = intdiv($mins, 60);
+                        $rem  = $mins % 60;
+                        $credited = (int)$tl['credited'];
+                        if ($credited === 2) {
+                            $estado = '<span class="badge badge-paid">Día completo</span>';
+                        } elseif ($credited === 1) {
+                            $estado = '<span class="badge badge-half">Medio día</span>';
+                        } else {
+                            $estado = '<span class="badge badge-full">En turno</span>';
+                        }
+                    ?>
+                    <tr>
+                        <?php if ($canManage): ?>
+                            <td>
+                                <strong><?= htmlspecialchars($tl['user_name'], ENT_QUOTES, 'UTF-8') ?></strong><br>
+                                <small style="color:#64748b;"><?= htmlspecialchars($tl['role_name'], ENT_QUOTES, 'UTF-8') ?></small>
+                            </td>
+                        <?php endif; ?>
+                        <td><?= htmlspecialchars($tl['branch_name'] ?? 'Principal', ENT_QUOTES, 'UTF-8') ?></td>
+                        <td><strong><?= date('g:i A', strtotime($tl['first_login_at'])) ?></strong></td>
+                        <td><?= date('g:i A', strtotime($tl['last_seen_at'])) ?></td>
+                        <td><?= $hrs ?>h <?= $rem ?>m</td>
+                        <td><?= $estado ?></td>
+                    </tr>
+                    <?php endforeach; ?>
+                <?php endif; ?>
+            </tbody>
+        </table>
+    </div>
 
     <!-- LISTADO DE DÍAS PENDIENTES DE PAGO -->
     <h3 style="margin-bottom:8px;">📋 Días Laborados Pendientes de Pago</h3>

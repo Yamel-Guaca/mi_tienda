@@ -1,6 +1,32 @@
 <?php
 // C:\xampp\htdocs\mi_tienda\public\carrito.php
 declare(strict_types=1);
+
+require_once __DIR__ . '/../includes/db.php';
+
+// Consultar stock actual de la "Sucursal Virtual" para detectar internamente pedidos bajo pedido
+$stockByProduct = [];
+try {
+    $pdo = DB::getConnection();
+    $stmtWebBranch = $pdo->prepare("SELECT id FROM branches WHERE LOWER(TRIM(name)) = 'sucursal virtual' LIMIT 1");
+    $stmtWebBranch->execute();
+    $webBranchId = (int)$stmtWebBranch->fetchColumn();
+
+    if ($webBranchId > 0) {
+        $stmtStock = $pdo->prepare("
+            SELECT product_id, COALESCE(SUM(quantity), 0) AS stock
+            FROM inventory
+            WHERE branch_id = ?
+            GROUP BY product_id
+        ");
+        $stmtStock->execute([$webBranchId]);
+        while ($row = $stmtStock->fetch(PDO::FETCH_ASSOC)) {
+            $stockByProduct[(int)$row['product_id']] = (int)$row['stock'];
+        }
+    }
+} catch (Throwable $e) {
+    // Si falla la consulta de stock, el carrito sigue funcionando sin bloquear la venta
+}
 ?>
 <!DOCTYPE html>
 <html lang="es">
@@ -50,8 +76,12 @@ declare(strict_types=1);
     .btn-delete { background: #fee2e2; color: #dc2626; border: none; padding: 6px 10px; border-radius: 6px; cursor: pointer; font-weight: 700; font-size: 12px; }
     .btn-delete:hover { background: #fecaca; }
 
+    .badge-order { display: inline-block; margin-top: 4px; background: #fef3c7; color: #92400e; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 5px; }
+
     .promo-shipping-bar { margin-top: 14px; padding: 10px 14px; border-radius: 8px; background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; font-size: 13px; font-weight: 600; }
     .promo-shipping-bar.free { background: #dcfce7; border-color: #86efac; color: #166534; }
+
+    .backorder-notice { margin-top: 10px; padding: 10px 14px; border-radius: 8px; background: #fffbeb; border: 1px solid #fde68a; color: #92400e; font-size: 12.5px; font-weight: 600; display: none; }
 
     /* Resumen totales */
     .totals-box { margin-top: 18px; padding-top: 14px; border-top: 2px solid #f1f5f9; display: flex; flex-direction: column; gap: 8px; }
@@ -114,6 +144,10 @@ declare(strict_types=1);
         </thead>
         <tbody id="cart-items"></tbody>
       </table>
+    </div>
+
+    <div id="backorder-notice" class="backorder-notice">
+      📦 Algunos productos de tu pedido se despachan <strong>bajo pedido</strong> (entrega estimada de 1 a 2 días hábiles tras confirmar el pago).
     </div>
 
     <div id="shipping-promo-msg" class="promo-shipping-bar"></div>
@@ -211,7 +245,12 @@ declare(strict_types=1);
 
 <script>
 const FREE_SHIPPING_SOACHA_MIN = 80000;
+const PRODUCT_STOCK_MAP = <?= json_encode($stockByProduct, JSON_UNESCAPED_UNICODE) ?>;
 const formatCOP = (val) => '$' + Math.round(Number(val || 0)).toLocaleString('es-CO');
+
+function getProductStock(productId) {
+  return Number(PRODUCT_STOCK_MAP[String(productId)] ?? 0);
+}
 
 function getDeliveryInfo(subtotal) {
   const selected = document.querySelector('input[name="delivery_mode"]:checked')?.value || 'pickup_danubio';
@@ -249,22 +288,33 @@ function renderCart() {
   const cart = JSON.parse(localStorage.getItem('cart_v1') || '[]');
   const tbody = document.getElementById('cart-items');
   let subtotal = 0;
+  let hasBackorder = false;
   tbody.innerHTML = '';
 
   if (cart.length === 0) {
     tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; padding:30px; color:#64748b;">Tu carrito está vacío. <a href="catalogo.php" style="color:#0B2545; font-weight:700;">Ver productos</a></td></tr>';
   } else {
     cart.forEach((item, index) => {
-      const lineSub = Number(item.price || 0) * Number(item.qty || 1);
+      const qty = Number(item.qty || 1);
+      const lineSub = Number(item.price || 0) * qty;
       subtotal += lineSub;
+
+      const currentStock = getProductStock(item.id);
+      const isBackorder = qty > currentStock;
+      if (isBackorder) hasBackorder = true;
+
+      const backorderTag = isBackorder
+        ? '<br><span class="badge-order">Bajo pedido (24-48 h)</span>'
+        : '';
+
       tbody.innerHTML += `
         <tr>
-          <td><strong>${item.name}</strong></td>
+          <td><strong>${item.name}</strong>${backorderTag}</td>
           <td>${formatCOP(item.price)}</td>
           <td>
             <div class="qty-controls">
               <button type="button" class="qty-btn" onclick="changeQty(${index}, -1)">−</button>
-              <span class="qty-val">${item.qty}</span>
+              <span class="qty-val">${qty}</span>
               <button type="button" class="qty-btn" onclick="changeQty(${index}, 1)">+</button>
             </div>
           </td>
@@ -273,6 +323,12 @@ function renderCart() {
         </tr>
       `;
     });
+  }
+
+  // Mostrar/ocultar aviso amigable de entrega para productos bajo pedido
+  const boNotice = document.getElementById('backorder-notice');
+  if (boNotice) {
+    boNotice.style.display = hasBackorder ? 'block' : 'none';
   }
 
   // Actualizar etiqueta de domicilio gratis en Soacha
@@ -341,14 +397,25 @@ function processWhatsAppOrder() {
   if (delivery.addressText) text += `*Dirección:* ${delivery.addressText}\n`;
   text += `\n*Productos:*\n`;
 
+  let faltantes = [];
   cart.forEach(i => {
-    const sub = Number(i.price) * Number(i.qty);
-    text += `• ${i.name} x${i.qty} = ${formatCOP(sub)}\n`;
+    const qty = Number(i.qty);
+    const sub = Number(i.price) * qty;
+    const stock = getProductStock(i.id);
+    const tag = qty > stock ? ' _(Bajo pedido)_' : '';
+    text += `• ${i.name} x${qty} = ${formatCOP(sub)}${tag}\n`;
+    if (qty > stock) {
+      faltantes.push(`${i.name} (faltan ${qty - stock})`);
+    }
   });
 
   text += `\n*Subtotal:* ${formatCOP(subtotal)}`;
   text += `\n*Envío:* ${delivery.fee === 0 ? 'Gratis' : formatCOP(delivery.fee)}`;
   text += `\n*TOTAL A PAGAR:* ${formatCOP(subtotal + delivery.fee)}`;
+
+  if (faltantes.length > 0) {
+    text += `\n\n_Nota de alistamiento: verificar disponibilidad / conseguir ${faltantes.join(', ')}._`;
+  }
 
   window.open(`https://wa.me/573163766890?text=${encodeURIComponent(text)}`, '_blank');
 }

@@ -1,7 +1,7 @@
 <?php
 /**
-- Módulo de Gestión de Productos
-- Permite listar, crear, editar, enviar a lista negra (soft delete), restaurar y gestionar precios e imágenes.
+ * Módulo de Gestión de Productos
+ * Permite listar, crear, editar, enviar a lista negra (soft delete), restaurar y gestionar precios e imágenes.
  */
 
 // ==========================================
@@ -56,11 +56,35 @@ $edit_price_tiers = [];
 $branchMinimums = [];
 
 // ==========================================
-// 1. CARGA GLOBAL DE TABLAS
+// 1. CARGA GLOBAL DE TABLAS Y CATEGORÍA BASE POR DEFECTO
 // ==========================================
 $branches = $pdo->query("SELECT id, name FROM branches ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
 $categories = $pdo->query("SELECT id, name FROM categories ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
 $subcategories = $pdo->query("SELECT id, name, category_id FROM subcategories ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
+
+// Obtener o crear Categoría y Subcategoría por defecto ("General") para productos base
+$stmtDefCat = $pdo->prepare("SELECT id FROM categories WHERE LOWER(TRIM(name)) = 'general' LIMIT 1");
+$stmtDefCat->execute();
+$defaultCategoryId = (int)$stmtDefCat->fetchColumn();
+
+if ($defaultCategoryId <= 0) {
+    $stmtInsCat = $pdo->prepare("INSERT INTO categories (name, active) VALUES ('General', 1)");
+    $stmtInsCat->execute();
+    $defaultCategoryId = (int)$pdo->lastInsertId();
+    $categories = $pdo->query("SELECT id, name FROM categories ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
+}
+
+$stmtDefSub = $pdo->prepare("SELECT id FROM subcategories WHERE category_id = ? AND LOWER(TRIM(name)) = 'general' LIMIT 1");
+$stmtDefSub->execute([$defaultCategoryId]);
+$defaultSubcategoryId = (int)$stmtDefSub->fetchColumn();
+
+if ($defaultSubcategoryId <= 0) {
+    $stmtInsSub = $pdo->prepare("INSERT INTO subcategories (name, category_id, active) VALUES ('General', ?, 1)");
+    $stmtInsSub->execute([$defaultCategoryId]);
+    $defaultSubcategoryId = (int)$pdo->lastInsertId();
+    $subcategories = $pdo->query("SELECT id, name, category_id FROM subcategories ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
+}
+
 $categoriesMapJs = json_encode(array_column($categories, 'name', 'id'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP);
 $subcategoriesMapJs = json_encode(array_column($subcategories, 'name', 'id'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP);
 
@@ -228,6 +252,8 @@ if ($action === 'create' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         $min_q = max(0, (int)($_POST['min_quantity'] ?? 0));
         $cat_id = (int)($_POST['category_id'] ?? 0);
         $sub_id = (int)($_POST['subcategory_id'] ?? 0);
+        if ($cat_id <= 0) $cat_id = $defaultCategoryId;
+        if ($sub_id <= 0) $sub_id = $defaultSubcategoryId;
         $active = 1;
         $cost_initial = max(0, floatval($_POST['cost_initial'] ?? 0));
 
@@ -564,17 +590,32 @@ $row = $stmt->fetch(PDO::FETCH_ASSOC);
 $lastSku = (int)($row['last_sku'] ?? 0);
 $nextSku = $lastSku > 0 ? $lastSku + 1 : 100;
 ?>
-<h3>Nuevo Producto</h3>
+<h3>Nuevo Producto (Base)</h3>
 <form method="POST" action="/mi_tienda/admin/productos.php?action=create" enctype="multipart/form-data">
 <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
 <input type="text" name="name" placeholder="Nombre del producto" maxlength="180" required>
 <input type="text" name="sku" id="sku" value="<?= (int)$nextSku ?>" maxlength="60" readonly required>
 <input type="number" step="0.01" name="price" id="price_field" placeholder="Precio" readonly required>
 
-<label>Categoría:</label>
-<select name="category_id" id="category_select" required><option value="">Seleccione una categoría</option><?php foreach ($categories as $c): ?><option value="<?= (int)$c['id'] ?>"><?= htmlspecialchars($c['name'], ENT_QUOTES, 'UTF-8') ?></option><?php endforeach; ?></select>
-<label>Subcategoría:</label>
-<select name="subcategory_id" id="subcategory_select" required><option value="">Seleccione una subcategoría</option></select>
+<label>Categoría (por defecto General):</label>
+<select name="category_id" id="category_select" required>
+    <?php foreach ($categories as $c): ?>
+        <option value="<?= (int)$c['id'] ?>" <?= ((int)$c['id'] === $defaultCategoryId) ? 'selected' : '' ?>>
+            <?= htmlspecialchars($c['name'], ENT_QUOTES, 'UTF-8') ?>
+        </option>
+    <?php endforeach; ?>
+</select>
+
+<label>Subcategoría (por defecto General):</label>
+<select name="subcategory_id" id="subcategory_select" required>
+    <?php foreach ($subcategories as $s): ?>
+        <?php if ((int)$s['category_id'] === $defaultCategoryId): ?>
+            <option value="<?= (int)$s['id'] ?>" <?= ((int)$s['id'] === $defaultSubcategoryId) ? 'selected' : '' ?>>
+                <?= htmlspecialchars($s['name'], ENT_QUOTES, 'UTF-8') ?>
+            </option>
+        <?php endif; ?>
+    <?php endforeach; ?>
+</select>
 
 <label>Costo inicial</label>
 <input type="number" step="0.01" id="cost_initial" name="cost_initial" value="0">

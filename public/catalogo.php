@@ -10,6 +10,14 @@ try {
     die("Error de conexión a la base de datos.");
 }
 
+// Buscar automáticamente la "Sucursal Virtual" para aislar el inventario de la tienda web
+$webBranchId = 0;
+try {
+    $stmtWebBranch = $pdo->prepare("SELECT id FROM branches WHERE LOWER(TRIM(name)) = 'sucursal virtual' LIMIT 1");
+    $stmtWebBranch->execute();
+    $webBranchId = (int)$stmtWebBranch->fetchColumn();
+} catch (Throwable $e) {}
+
 // Detectar automáticamente prefijo (/mi_tienda o raíz '') para que las imágenes nunca fallen
 $scriptDir = str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/public'));
 $basePath  = preg_replace('#/public$#', '', $scriptDir);
@@ -47,8 +55,8 @@ try {
 } catch (Throwable $e) {}
 
 // --- Filtros SQL ---
-$where  = ["p.visible_web = 1", "p.active = 1"];
-$params = [];
+$where  = ["p.visible_web = 1", "p.active = 1", "p.deleted_at IS NULL"];
+$params = [':webBranchId' => $webBranchId];
 
 if ($q !== '') {
     $where[] = "(
@@ -97,7 +105,10 @@ $countSql = "
     LEFT JOIN categories c ON p.category_id = c.id
     LEFT JOIN subcategories s ON p.subcategory_id = s.id
     LEFT JOIN (
-        SELECT product_id, SUM(quantity) AS stock FROM inventory GROUP BY product_id
+        SELECT product_id, SUM(quantity) AS stock
+        FROM inventory
+        WHERE branch_id = :webBranchId
+        GROUP BY product_id
     ) inv ON inv.product_id = p.id
     $whereSql
 ";
@@ -136,7 +147,10 @@ $sql = "
     LEFT JOIN categories c ON p.category_id = c.id
     LEFT JOIN subcategories s ON p.subcategory_id = s.id
     LEFT JOIN (
-        SELECT product_id, SUM(quantity) AS stock FROM inventory GROUP BY product_id
+        SELECT product_id, SUM(quantity) AS stock
+        FROM inventory
+        WHERE branch_id = :webBranchId
+        GROUP BY product_id
     ) inv ON inv.product_id = p.id
     $whereSql
     GROUP BY p.id
@@ -145,7 +159,7 @@ $sql = "
 ";
 $stmt = $pdo->prepare($sql);
 foreach ($params as $k => $v) {
-    $stmt->bindValue($k, $v);
+    $stmt->bindValue($k, $v, is_int($v) ? PDO::PARAM_INT : PDO::PARAM_STR);
 }
 $stmt->bindValue(':limit', $perPage, PDO::PARAM_INT);
 $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
@@ -298,7 +312,7 @@ function format_cop(float $amount): string {
     .oferta-card h4 { color: var(--azul); font-size: 14.5px; margin: 10px 0 4px 0; text-transform: uppercase; cursor: pointer; line-height: 1.35; }
     .oferta-card h4:hover { color: #1d4ed8; text-decoration: underline; }
     .cat-tag { color: #64748b; font-size: 11.5px; font-weight: 600; margin-bottom: 8px; }
-    .badge-out { position: absolute; right: 20px; top: 20px; background: #dc2626; color: #fff; padding: 4px 9px; border-radius: 6px; font-weight: 700; font-size: 11px; z-index: 10; }
+    .badge-order { position: absolute; right: 20px; top: 20px; background: #d97706; color: #fff; padding: 4px 9px; border-radius: 6px; font-weight: 700; font-size: 11px; z-index: 10; }
     .badge-wholesale { position: absolute; left: 20px; top: 20px; background: var(--amarillo); color: var(--azul-dark); padding: 3px 8px; border-radius: 6px; font-weight: 800; font-size: 10.5px; z-index: 10; }
 
     /* Selector de presentación en tarjeta */
@@ -307,14 +321,13 @@ function format_cop(float $amount): string {
     .price-row { margin-top: auto; display: flex; justify-content: space-between; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid #f1f5f9; }
     .price { font-weight: 800; color: var(--azul-dark); font-size: 1.2rem; font-family: 'Poppins', sans-serif; }
     .stock-txt { font-size: 11.5px; color: #16a34a; font-weight: 600; }
-    .stock-txt.out { color: #dc2626; }
+    .stock-txt.under-order { color: #d97706; }
 
     .card-btns { display: flex; gap: 6px; }
     .btn-detail { background: #f1f5f9; color: #334155; border: none; padding: 8px 10px; border-radius: 7px; cursor: pointer; font-weight: 700; font-size: 12.5px; }
     .btn-detail:hover { background: #e2e8f0; }
     .btn-add { background: var(--azul); color: #fff; border: none; padding: 8px 14px; border-radius: 7px; cursor: pointer; font-weight: 700; font-size: 13px; transition: background 0.2s; }
     .btn-add:hover { background: var(--azul-dark); }
-    .btn-add:disabled { background: #cbd5e1; color: #64748b; cursor: not-allowed; }
 
     /* Carousel */
     .prod-carousel { position: relative; width: 100%; height: var(--carousel-height); border-radius: 10px; overflow: hidden; background: #f8fafc; }
@@ -365,7 +378,7 @@ function format_cop(float $amount): string {
 <body>
 
 <div class="top-strip">
-  🚚 Domicilios rápidos en Soacha y alrededores • 📦 Ventas al por mayor y al detal
+  🚚 Entregas en Soacha (24 h) • 📦 Pedidos al por mayor: despacho sujeto a confirmación (1 a 2 días hábiles)
 </div>
 
 <header>
@@ -510,7 +523,7 @@ function format_cop(float $amount): string {
 
       <label>
         <input type="checkbox" name="stock" value="1" <?= $onlyStock ? 'checked' : '' ?> onchange="this.form.submit()">
-        Solo disponibles
+        Solo entrega inmediata
       </label>
 
       <select name="sort" onchange="this.form.submit()">
@@ -565,7 +578,7 @@ function format_cop(float $amount): string {
           'id'          => $pId,
           'name'        => $p['name'],
           'sku'         => $p['sku'] ?? '',
-          'description' => $p['description'] ?: 'Producto de alta calidad disponible para entrega inmediata en Plásticos y Desechables Fress-Bolsa.',
+          'description' => $p['description'] ?: 'Producto de alta calidad disponible para entrega inmediata o bajo pedido en Plásticos y Desechables Fress-Bolsa.',
           'price'       => $unitPrice,
           'stock'       => $stockQty,
           'images'      => $images,
@@ -574,7 +587,7 @@ function format_cop(float $amount): string {
       ?>
         <article class="oferta-card" data-product='<?= $productPayload ?>'>
           <?php if ($stockQty <= 0): ?>
-            <div class="badge-out">Agotado</div>
+            <div class="badge-order">Bajo pedido</div>
           <?php elseif (!empty($tiers)): ?>
             <div class="badge-wholesale">Precio x Mayor</div>
           <?php endif; ?>
@@ -620,15 +633,15 @@ function format_cop(float $amount): string {
           <div class="price-row">
             <div>
               <div class="price js-card-price"><?= format_cop($unitPrice) ?></div>
-              <div class="stock-txt <?= $stockQty <= 0 ? 'out' : '' ?>">
-                <?= $stockQty > 0 ? "Disponible ({$stockQty})" : 'Sin stock' ?>
+              <div class="stock-txt <?= $stockQty <= 0 ? 'under-order' : '' ?>">
+                <?= $stockQty > 0 ? 'Disponible' : 'Bajo pedido (24-48 h)' ?>
               </div>
             </div>
 
             <div class="card-btns">
               <button type="button" class="btn-detail" onclick="openProductDetail(this)" title="Ver descripción y detalle">Detalle</button>
-              <button type="button" class="btn-add js-card-add" <?= $stockQty <= 0 ? 'disabled' : '' ?>>
-                <?= $stockQty <= 0 ? 'Agotado' : '+ Agregar' ?>
+              <button type="button" class="btn-add js-card-add">
+                + Agregar
               </button>
             </div>
           </div>
@@ -785,8 +798,8 @@ function openProductDetail(triggerEl) {
   }
 
   const addBtn = document.getElementById('md-add-btn');
-  addBtn.disabled = activeModalProduct.stock <= 0;
-  addBtn.textContent = activeModalProduct.stock <= 0 ? 'Producto Agotado' : '🛒 Agregar al Carrito';
+  addBtn.disabled = false;
+  addBtn.textContent = activeModalProduct.stock <= 0 ? '🛒 Solicitar bajo pedido' : '🛒 Agregar al Carrito';
 
   updateModalPrice();
   document.getElementById('productModal').classList.add('open');
@@ -816,7 +829,7 @@ function closeProductModal() {
 }
 
 document.getElementById('md-add-btn').addEventListener('click', function () {
-  if (!activeModalProduct || activeModalProduct.stock <= 0) return;
+  if (!activeModalProduct) return;
   const tierSel = document.getElementById('md-tier');
   let tierId = '';
   let tierLabel = '';
@@ -873,7 +886,6 @@ document.addEventListener('DOMContentLoaded', function () {
   // Botón agregar directo desde la tarjeta
   document.querySelectorAll('.js-card-add').forEach(btn => {
     btn.addEventListener('click', function () {
-      if (this.disabled) return;
       const card = this.closest('.oferta-card');
       const prod = JSON.parse(card.getAttribute('data-product'));
       const tierSel = card.querySelector('.tier-select');
