@@ -8,7 +8,7 @@ require_once __DIR__ . '/../includes/auth_functions.php';
 require_once __DIR__ . '/../includes/db.php';
 
 // Exigir sesión iniciada de Administrador (1) o Cajero (3)
-require_role([1, 3]);
+require_role([1, 2, 3]);
 
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
